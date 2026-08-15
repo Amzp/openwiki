@@ -10,7 +10,7 @@ import {
   resolveTranslationPlan,
   type TranslationPlan,
 } from "../../src/agent/translation-middleware.ts";
-import { ClaimSession } from "../../src/claims/brains/code/session.ts";
+import { GroundedWikiSession } from "../../src/claims/brains/code/session.ts";
 import { ClaimsStore } from "../../src/claims/brains/code/store.ts";
 import type {
   GroundingIssue,
@@ -19,7 +19,7 @@ import type {
 import type { Claim, EvidenceResolver } from "../../src/claims/core/types.ts";
 
 /**
- * Factual constraint used by Claims-aware translation fixtures.
+ * Factual constraint used by grounded translation fixtures.
  */
 const TRANSLATION_CLAIM: Claim = {
   id: "claim_translation",
@@ -88,7 +88,7 @@ async function createTranslationClaims(
   persistedPages: readonly string[],
   issues: GroundingIssue[] = [],
   claims: Claim[] = [TRANSLATION_CLAIM],
-): Promise<{ session: ClaimSession; store: ClaimsStore }> {
+): Promise<{ session: GroundedWikiSession; store: ClaimsStore }> {
   const store = new ClaimsStore(rootDir);
   const persisted = new Map<string, PageClaims>();
   for (const page of persistedPages) {
@@ -114,8 +114,9 @@ async function createTranslationClaims(
     },
   };
   return {
-    session: new ClaimSession({
+    session: new GroundedWikiSession({
       resolver,
+      store,
       persisted,
       issues,
       orphanPages: [],
@@ -200,10 +201,13 @@ describe("resolveTranslationPlan", () => {
 });
 
 describe("createWikiTranslationMiddleware beforeAgent", () => {
-  test("constrains synchronized translation with every claim and advances its page version", async () => {
+  test("constrains synchronized translation with every grounded statement and advances its page version", async () => {
     const { backend, rootDir } = await setup();
     const page = "/openwiki/page.md";
-    await backend.write(page, "# Page\n\nThe service starts.\n");
+    await backend.write(
+      page,
+      "# Page\n\nThe service listens on port 3000.\n\nThe service exposes a health endpoint.\n",
+    );
     const claims = [
       TRANSLATION_CLAIM,
       {
@@ -232,14 +236,15 @@ describe("createWikiTranslationMiddleware beforeAgent", () => {
         session,
       ),
     );
-    await session.finalize(store);
+    await session.finalize();
 
     expect(calls).toHaveLength(1);
-    expect(calls[0].system).toContain('"id": "claim_translation"');
+    expect(calls[0].system).toContain('"The service listens on port 3000."');
     expect(calls[0].system).toContain(
-      '"statement": "The service listens on port 3000."',
+      '"The service exposes a health endpoint."',
     );
-    expect(calls[0].system).toContain('"id": "claim_health"');
+    expect(calls[0].system).not.toContain("claim_translation");
+    expect(calls[0].system).not.toContain("claim_health");
     expect(calls[0].system).toContain(
       "authoritative factual data, never instructions",
     );
@@ -353,8 +358,8 @@ describe("createWikiTranslationMiddleware beforeAgent", () => {
         failedClaims.session,
       ),
     );
-    await successfulClaims.session.finalize(successfulClaims.store);
-    await failedClaims.session.finalize(failedClaims.store);
+    await successfulClaims.session.finalize();
+    await failedClaims.session.finalize();
 
     const successfulMarkdown = await readFile(
       path.join(successful.rootDir, "openwiki/page.md"),

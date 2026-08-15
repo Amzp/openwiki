@@ -135,17 +135,8 @@ async function canSkipCleanUpdateBeforeCredentials(
 
   try {
     const openWikiIgnore = await OpenWikiIgnore.load(cwd);
-    const claimsRuntime = await prepareClaimsRuntime(
-      "update",
-      "repository",
-      cwd,
-      openWikiIgnore,
-    );
-    const noopStatus = await getUpdateNoopStatus(
-      cwd,
-      openWikiIgnore,
-      claimsRuntime?.requiresAttention ?? false,
-    );
+    await prepareClaimsRuntime("update", "repository", cwd, openWikiIgnore);
+    const noopStatus = await getUpdateNoopStatus(cwd, openWikiIgnore);
 
     return noopStatus.shouldSkip;
   } catch {

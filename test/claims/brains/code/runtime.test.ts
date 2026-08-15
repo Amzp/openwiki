@@ -59,20 +59,18 @@ describe("prepareClaimsRuntime", () => {
       new OpenWikiIgnore([]),
     );
 
-    expect(runtime?.context).toEqual({ issues: [] });
-    expect(runtime?.requiresAttention).toBe(true);
-    expect(runtime?.session.fetchClaims(orphanPage)).toEqual({
-      revision: 0,
-      claims: [],
+    expect(runtime?.context).toEqual({
+      affectedPageCount: 0,
+      potentiallyStaleStatementCount: 0,
+      synchronizationIssueCount: 0,
     });
-    runtime?.session.recordDeletion(orphanPage);
-    await runtime?.session.finalize(runtime.store);
+    await runtime?.session.finalize();
     await expect(store.loadPage(orphanPage)).resolves.toBeNull();
   });
 
   test("runs update preflight and seeds ungrounded pages", async () => {
     const page = "/openwiki/page.md";
-    await writePage(page, "# Page\n");
+    await writePage(page, "# Page\n\nThe page exists.\n");
 
     const runtime = await prepareClaimsRuntime(
       "update",
@@ -81,19 +79,16 @@ describe("prepareClaimsRuntime", () => {
       new OpenWikiIgnore([]),
     );
 
-    expect(runtime?.context.issues).toEqual([
-      { page, kind: "ungrounded-page" },
-    ]);
-    expect(runtime?.requiresAttention).toBe(true);
-    expect(runtime?.session.fetchClaims(page)).toEqual({
-      revision: 0,
-      claims: [],
+    expect(runtime?.context).toEqual({
+      affectedPageCount: 1,
+      potentiallyStaleStatementCount: 0,
+      synchronizationIssueCount: 1,
     });
   });
 
   test("loads synchronized persisted claims into update working state", async () => {
     const page = "/openwiki/page.md";
-    await writePage(page, "# Page\n");
+    await writePage(page, "# Page\n\nThe page exists.\n");
     const store = new ClaimsStore(rootDir);
     const pageClaims = {
       schemaVersion: 1 as const,
@@ -120,18 +115,14 @@ describe("prepareClaimsRuntime", () => {
       new OpenWikiIgnore([]),
     );
 
-    expect(runtime?.context.issues).toEqual([
-      {
-        page,
-        kind: "unresolved",
-        claimId: "claim_existing",
-        resources: ["repo://package.json"],
-      },
-    ]);
-    expect(runtime?.requiresAttention).toBe(true);
-    expect(runtime?.session.fetchClaims(page).claims).toEqual(
-      pageClaims.claims,
-    );
+    expect(runtime?.context).toEqual({
+      affectedPageCount: 1,
+      potentiallyStaleStatementCount: 1,
+      synchronizationIssueCount: 0,
+    });
+    expect(
+      await runtime?.session.augmentRead(page, "# Page\n\nThe page exists.\n"),
+    ).toContain("The page exists.");
   });
 
   test("allows update no-op only when persisted Claims state is fresh", async () => {
@@ -151,7 +142,10 @@ describe("prepareClaimsRuntime", () => {
       new OpenWikiIgnore([]),
     );
 
-    expect(runtime?.context).toEqual({ issues: [] });
-    expect(runtime?.requiresAttention).toBe(false);
+    expect(runtime?.context).toEqual({
+      affectedPageCount: 0,
+      potentiallyStaleStatementCount: 0,
+      synchronizationIssueCount: 0,
+    });
   });
 });

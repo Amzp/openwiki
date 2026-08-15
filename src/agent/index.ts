@@ -19,15 +19,11 @@ import {
   type GlobResult,
 } from "deepagents";
 import { createOpenWikiConnectorTools } from "../connectors/tools.js";
-import { createClaimsAuthoringMiddleware } from "../claims/brains/code/middleware.js";
 import {
   prepareClaimsRuntime,
   type ClaimsRuntime,
 } from "../claims/brains/code/runtime.js";
-import {
-  createClaimsDeleteFileTool,
-  createClaimsTools,
-} from "../claims/brains/code/tools.js";
+import { createGroundedFilesystemIntegration } from "../claims/brains/code/filesystem-integration.js";
 import {
   DEBUG_ENV_KEYS,
   loadOpenWikiEnv,
@@ -189,16 +185,12 @@ export async function runOpenWikiAgent(
   emitDebug(
     options,
     claimsRuntime
-      ? `claims.issues=${claimsRuntime.context.issues.length}`
-      : "claims=disabled",
+      ? `grounding.affected_pages=${claimsRuntime.context.affectedPageCount}`
+      : "grounding=disabled",
   );
 
   if (command === "update" && shouldCheckUpdateNoop(options)) {
-    const noopStatus = await getUpdateNoopStatus(
-      runtimeCwd,
-      openWikiIgnore,
-      claimsRuntime?.requiresAttention ?? false,
-    );
+    const noopStatus = await getUpdateNoopStatus(runtimeCwd, openWikiIgnore);
 
     if (noopStatus.shouldSkip) {
       const message =
@@ -428,6 +420,13 @@ function createOpenWikiAgentGraph(
     virtualMode: true,
   });
   const backend = createAgentBackend(wikiBackend);
+  const groundedFilesystem = options.claimsRuntime
+    ? createGroundedFilesystemIntegration(
+        backend,
+        options.claimsRuntime.session,
+        AGENT_FILESYSTEM_PERMISSIONS,
+      )
+    : undefined;
   // An update inherits the wiki's persisted language unless --language requests a
   // different one. The plan drives a beforeAgent pass that, on a switch,
   // retranslates every page so the incremental update does not leave a mix of the
@@ -448,15 +447,7 @@ function createOpenWikiAgentGraph(
     model: options.model,
     tools: [
       ...createOpenWikiConnectorTools(options.outputMode),
-      ...(options.claimsRuntime
-        ? [
-            createClaimsDeleteFileTool(
-              options.claimsRuntime.session,
-              wikiBackend,
-            ),
-            ...createClaimsTools(options.claimsRuntime.session),
-          ]
-        : []),
+      ...(groundedFilesystem?.tools ?? []),
     ],
     checkpointer: options.checkpointer,
     backend,
@@ -494,9 +485,7 @@ function createOpenWikiAgentGraph(
                   ),
                 ]
               : []),
-            ...(options.claimsRuntime
-              ? [createClaimsAuthoringMiddleware(options.claimsRuntime.session)]
-              : []),
+            ...(groundedFilesystem?.middleware ?? []),
             createOpenWikiIndexMiddleware(
               wikiBackend,
               options.outputMode,
@@ -711,18 +700,7 @@ async function runOpenWikiAgentCore(
     metadataWritten = await inStage("finalize", async () => {
       await cleanupTemporaryPlanFile(command, cwd, outputMode, options);
       if (claimsRuntime) {
-        const outstanding = await claimsRuntime.session.finalize(
-          claimsRuntime.store,
-        );
-        if (outstanding.length > 0) {
-          const pages = outstanding.map((item) => item.page).join(", ");
-          const message = `Claims reconciliation remains unfinished for ${outstanding.length} page${outstanding.length === 1 ? "" : "s"}; completed pages were persisted and unfinished pages will be retried on a future update: ${pages}`;
-          emitDebug(
-            options,
-            `claims.reconciliation=unfinished pages=${outstanding.length}`,
-          );
-          options.onEvent?.({ type: "text", text: message });
-        }
+        await claimsRuntime.session.finalize();
       }
       return persistRunMetadataIfChanged(
         command,

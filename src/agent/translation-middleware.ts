@@ -4,8 +4,7 @@ import { HumanMessage, SystemMessage } from "@langchain/core/messages";
 import type { BackendProtocolV2, FileInfo } from "deepagents";
 import { createMiddleware } from "langchain";
 import path from "node:path";
-import type { ClaimSession } from "../claims/brains/code/session.js";
-import type { Claim } from "../claims/core/types.js";
+import type { GroundedWikiSession } from "../claims/brains/code/session.js";
 import { getErrorMessage } from "../platform/diagnostics.js";
 import {
   OPENWIKI_TRANSLATION_PENDING_FIELD,
@@ -155,8 +154,8 @@ function primarySubtag(tag: string | undefined): string {
  * @param plan - Resolved language transition.
  * @param onWarning - Sanitized warning sink.
  * @param onStatus - User-visible status sink.
- * @param claimsSession - Optional repository Claims state.
- * @default claimsSession undefined; translation retains its existing behavior outside repository Claims runs.
+ * @param groundingSession - Optional repository grounding state.
+ * @default groundingSession undefined; translation retains its existing behavior outside repository runs.
  * @returns Translation middleware.
  */
 export function createWikiTranslationMiddleware(
@@ -170,7 +169,7 @@ export function createWikiTranslationMiddleware(
   onStatus: (message: string) => void = (message) => {
     process.stderr.write(`${message}\n`);
   },
-  claimsSession?: ClaimSession,
+  groundingSession?: GroundedWikiSession,
 ) {
   return createMiddleware({
     name: "OpenWikiTranslationMiddleware",
@@ -182,7 +181,7 @@ export function createWikiTranslationMiddleware(
         plan,
         onWarning,
         onStatus,
-        claimsSession,
+        groundingSession,
       );
     },
   });
@@ -205,7 +204,7 @@ export function createWikiTranslationMiddleware(
  * @param plan - Resolved language transition.
  * @param onWarning - Sanitized warning sink.
  * @param onStatus - User-visible status sink.
- * @param claimsSession - Optional repository Claims state.
+ * @param groundingSession - Optional repository grounding state.
  */
 async function translateWiki(
   backend: BackendProtocolV2,
@@ -214,7 +213,7 @@ async function translateWiki(
   plan: TranslationPlan,
   onWarning: (message: string) => void,
   onStatus: (message: string) => void,
-  claimsSession: ClaimSession | undefined,
+  groundingSession: GroundedWikiSession | undefined,
 ): Promise<void> {
   const root = outputMode === "local-wiki" ? "/" : "/openwiki";
   const failures: string[] = [];
@@ -238,8 +237,9 @@ async function translateWiki(
       undefined;
     if (!plan.translateAll && !pending) continue;
 
-    const claims = claimsSession?.getOwnedTranslationClaims(filePath);
-    if (claimsSession && claims === null) {
+    const groundedStatements =
+      groundingSession?.getTranslationStatements(filePath);
+    if (groundingSession && groundedStatements === null) {
       continue;
     }
 
@@ -257,9 +257,9 @@ async function translateWiki(
         filePath,
         content,
         plan,
-        claims ?? [],
+        groundedStatements ?? [],
       );
-      claimsSession?.recordOwnedTranslation(filePath);
+      await groundingSession?.recordOwnedTranslation(filePath);
     } catch (error) {
       const reasons = [getErrorMessage(error)];
       const stampError = await markPending(
@@ -271,7 +271,7 @@ async function translateWiki(
       if (stampError) {
         reasons.push(`could not mark it for retry: ${stampError}`);
       } else {
-        claimsSession?.recordOwnedTranslation(filePath);
+        await groundingSession?.recordOwnedTranslation(filePath);
       }
       failures.push(`- ${filePath}: ${reasons.join("; ")}`);
     }
@@ -300,7 +300,7 @@ async function translateWiki(
  * @param filePath - Canonical virtual Markdown path.
  * @param original - Current Markdown.
  * @param plan - Resolved language transition.
- * @param claims - Complete claims the translation must preserve.
+ * @param groundedStatements - Factual statements the translation must preserve.
  */
 async function translatePage(
   backend: BackendProtocolV2,
@@ -308,7 +308,7 @@ async function translatePage(
   filePath: string,
   original: string,
   plan: TranslationPlan,
-  claims: readonly Claim[],
+  groundedStatements: readonly string[],
 ): Promise<void> {
   if (!original.trim()) return;
 
@@ -317,7 +317,7 @@ async function translatePage(
     original,
     plan.source,
     plan.target,
-    claims,
+    groundedStatements,
   );
   if (!translated.trim()) {
     throw new Error("the model returned an empty translation");
@@ -372,7 +372,7 @@ async function markPending(
  * @param content - Markdown to translate.
  * @param from - Expected source language.
  * @param to - Required target language.
- * @param claims - Complete factual constraints for the page.
+ * @param groundedStatements - Complete factual constraints for the page.
  * @returns Raw translated Markdown.
  */
 async function translateMarkdown(
@@ -380,11 +380,11 @@ async function translateMarkdown(
   content: string,
   from: string,
   to: string,
-  claims: readonly Claim[],
+  groundedStatements: readonly string[],
 ): Promise<string> {
   const response = await model.invoke(
     [
-      new SystemMessage(buildTranslationPrompt(from, to, claims)),
+      new SystemMessage(buildTranslationPrompt(from, to, groundedStatements)),
       new HumanMessage(content),
     ],
     { tags: [NOSTREAM_TAG] },
@@ -403,19 +403,15 @@ async function translateMarkdown(
  *
  * @param from - Expected source language.
  * @param to - Required target language.
- * @param claims - Complete factual constraints for the page.
+ * @param groundedStatements - Complete factual constraints for the page.
  * @returns Translation system prompt.
  */
 function buildTranslationPrompt(
   from: string,
   to: string,
-  claims: readonly Claim[],
+  groundedStatements: readonly string[],
 ): string {
-  const factualConstraints = JSON.stringify(
-    claims.map((claim) => ({ id: claim.id, statement: claim.statement })),
-    null,
-    2,
-  );
+  const factualConstraints = JSON.stringify(groundedStatements, null, 2);
 
   return `You are a professional technical translator for a software documentation wiki.
 Translate the Markdown document provided by the user into ${describeLanguage(

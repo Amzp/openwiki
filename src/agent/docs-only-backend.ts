@@ -468,7 +468,7 @@ export class OpenWikiLocalShellBackend extends LocalShellBackend {
       return {
         exitCode: 1,
         output:
-          "OpenWiki Claims state is implementation-owned and unavailable to shell execute. Use fetch_claims and update_claims.",
+          "OpenWiki grounding state is implementation-owned and unavailable to shell execute. Read and author OpenWiki pages through the normal filesystem tools.",
         truncated: false,
       };
     }

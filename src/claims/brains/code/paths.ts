@@ -1,5 +1,5 @@
 import path from "node:path";
-import { ClaimSessionError } from "../../core/errors.js";
+import { GroundingError } from "../../core/errors.js";
 
 /**
  * OpenWiki-owned claims directory relative to the wiki root.
@@ -25,38 +25,20 @@ export const RESERVED_WIKI_FILES: ReadonlySet<string> = new Set([
 export function normalizeWikiPagePath(page: string): string {
   const slashed = page.trim().replace(/\\/gu, "/");
   if (hasTraversalSegment(slashed)) {
-    throw new ClaimSessionError(
+    throw new GroundingError(
       `Claim page cannot contain traversal segments: ${page}`,
     );
   }
   const absolute = path.posix.normalize(`/${slashed.replace(/^\/+/, "")}`);
   if (!absolute.startsWith("/openwiki/") || !absolute.endsWith(".md")) {
-    throw new ClaimSessionError(
+    throw new GroundingError(
       `Claim page must be a Markdown file below /openwiki: ${page}`,
     );
   }
   if (!isGroundedWikiPage(absolute)) {
-    throw new ClaimSessionError(
-      `Claim page is reserved or structural: ${page}`,
-    );
+    throw new GroundingError(`Claim page is reserved or structural: ${page}`);
   }
   return absolute;
-}
-
-/**
- * Canonicalizes a model-supplied page with an optional wiki-root prefix.
- *
- * @param page - Agent-supplied canonical, repository-relative, or wiki-relative path.
- * @returns Canonical `/openwiki/...md` path for internal Claims APIs.
- */
-export function normalizeClaimsToolPagePath(page: string): string {
-  const slashed = page.trim().replace(/\\/gu, "/");
-  const unrooted = slashed.replace(/^\/+/, "");
-  const rooted =
-    unrooted === "openwiki" || unrooted.startsWith("openwiki/")
-      ? unrooted
-      : `openwiki/${unrooted}`;
-  return normalizeWikiPagePath(rooted);
 }
 
 /**

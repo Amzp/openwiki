@@ -1,534 +1,505 @@
-import { randomUUID } from "node:crypto";
-import { ClaimSessionError } from "../../core/errors.js";
-import { applyClaimOperations, cloneClaims } from "../../core/mutations.js";
-import { normalizeWikiPagePath } from "./paths.js";
-import { ClaimsStore } from "./store.js";
-import type { Claim, EvidenceResolver } from "../../core/types.js";
 import type {
-  FetchClaimsResult,
-  GroundingIssue,
-  PageClaims,
-  ReconciliationObligation,
-  UpdateClaimsInput,
+  BackendProtocolV2,
+  DeleteResult,
+  EditResult,
+  WriteResult,
+} from "deepagents";
+import { GroundingError } from "../../core/errors.js";
+import type { Claim, EvidenceResolver } from "../../core/types.js";
+import { type CompiledGrounding, GroundingCompiler } from "./compiler.js";
+import {
+  cloneClaims,
+  countExactOccurrences,
+  hashMarkdown,
+  retainAnchoredClaims,
+} from "./document.js";
+import { isGroundedWikiPage, normalizeWikiPagePath } from "./paths.js";
+import { ClaimsStore } from "./store.js";
+import {
+  CODE_CLAIMS_SCHEMA_VERSION,
+  type GroundingInput,
+  type GroundingIssue,
+  type PageClaims,
 } from "./types.js";
-import { CODE_CLAIMS_SCHEMA_VERSION } from "./types.js";
 
 /**
- * Injectable Claim session options.
+ * Detects grounding parameters accidentally serialized into Markdown content.
  */
-export interface ClaimSessionOptions {
+const SERIALIZED_GROUNDING_PARAMETER =
+  /<\/(?:content|new_string|parameter)>\s*<parameter\s+name=["']grounding["']>/iu;
+
+/**
+ * Construction options for one run-scoped grounded document session.
+ */
+export interface GroundedWikiSessionOptions {
   /**
-   * Deterministic repository evidence resolver.
+   * Resolver used for read-time freshness checks and grounding compilation.
    */
   resolver: EvidenceResolver;
 
   /**
-   * Valid persisted page state loaded before the run.
+   * Persistent Markdown and sidecar store for the repository.
+   */
+  store: ClaimsStore;
+
+  /**
+   * Valid sidecars loaded during deterministic preflight.
    */
   persisted: Map<string, PageClaims>;
 
   /**
-   * Deterministic preflight issues requiring reconciliation.
+   * Preflight issues used to detect page-level anchor drift on reads.
    */
   issues: GroundingIssue[];
 
   /**
-   * Sidecars whose Markdown pages no longer exist.
+   * Sidecars whose owning Markdown page no longer exists.
    */
   orphanPages: string[];
 
   /**
-   * Identifier factory used for newly added claims.
-   *
-   * @default a `claim_`-prefixed cryptographically random UUID.
+   * Optional deterministic Claim ID factory used by tests.
    */
   createClaimId?: () => string;
 }
 
 /**
- * Internal mutable state for one generated page during one run.
+ * Coordinates grounded OpenWiki reads and filesystem mutations for one run.
+ *
+ * The session owns run-local page state and consistency boundaries. Pure Claim
+ * compilation lives in {@link GroundingCompiler}; durable filesystem access
+ * remains in {@link ClaimsStore}.
  */
-interface WorkingPageState {
+export class GroundedWikiSession {
   /**
-   * Complete current working claim set.
-   */
-  claims: Claim[];
-
-  /**
-   * Completion gate for the latest queued mutation on this page.
-   */
-  pendingMutation: Promise<void>;
-
-  /**
-   * Monotonic claim revision incremented after every successful mutation batch.
-   */
-  revision: number;
-
-  /**
-   * Most recent revision returned through `fetch_claims`.
-   *
-   * @default undefined until the agent fetches this page's claims.
-   */
-  fetchedRevision?: number;
-
-  /**
-   * Claim revision used by the latest successful Markdown write.
-   *
-   * @default undefined until the page is written after a matching fetch.
-   */
-  writtenRevision?: number;
-
-  /**
-   * Whether the page was deleted after fetching an empty claim set.
-   *
-   * @default false.
-   */
-  deleted: boolean;
-
-  /**
-   * Whether deterministic preflight requires agent-owned reconciliation.
-   */
-  requiresReconciliation: boolean;
-
-  /**
-   * Preflight claim issues not yet targeted by a successful mutation.
-   */
-  pendingIssues: GroundingIssue[];
-}
-
-/**
- * One synchronized page frozen for a finalization pass.
- */
-interface FinalizablePage {
-  /**
-   * Canonical generated-page path.
-   */
-  page: string;
-
-  /**
-   * Mutable run state selected at the start of finalization.
-   */
-  state: WorkingPageState;
-
-  /**
-   * Hash of the finalized Markdown.
-   *
-   * @default undefined when the page was deleted.
-   */
-  pageVersion?: string;
-}
-
-/**
- * Run-scoped authoritative working claim state.
- */
-export class ClaimSession {
-  /**
-   * Deterministic evidence resolver.
+   * Resolver used for read-time freshness checks.
    */
   private readonly resolver: EvidenceResolver;
 
   /**
-   * Working page state keyed by canonical virtual path.
+   * Repository-scoped Markdown and sidecar persistence.
    */
-  private readonly pages = new Map<string, WorkingPageState>();
+  private readonly store: ClaimsStore;
 
   /**
-   * Sidecars eligible for successful-run orphan cleanup.
+   * Deterministic transient-grounding compiler.
+   */
+  private readonly compiler: GroundingCompiler;
+
+  /**
+   * Run-local synchronized page state keyed by virtual path.
+   */
+  private readonly pages: Map<string, PageClaims>;
+
+  /**
+   * Pages whose preflight findings may require read-time synchronization warnings.
+   */
+  private readonly issuePages: Set<string>;
+
+  /**
+   * Sidecars whose owning Markdown was absent during preflight.
    */
   private readonly orphanPages: string[];
 
   /**
-   * OpenWiki-owned identifier factory.
+   * Per-page mutation barriers for run-local serialization.
    */
-  private readonly createClaimId: () => string;
+  private readonly pending = new Map<string, Promise<void>>();
 
-  constructor(options: ClaimSessionOptions) {
+  /**
+   * Creates a session from deterministic preflight state.
+   *
+   * @param options - Resolver, store, persisted state, and optional ID factory.
+   */
+  constructor(options: GroundedWikiSessionOptions) {
     this.resolver = options.resolver;
-    this.orphanPages = [
-      ...new Set(options.orphanPages.map(normalizeWikiPagePath)),
-    ].sort((left, right) => left.localeCompare(right));
-    this.createClaimId =
-      options.createClaimId ??
-      (() => `claim_${randomUUID().replaceAll("-", "")}`);
-
-    const issuePages = new Set(
+    this.store = options.store;
+    this.compiler = new GroundingCompiler({
+      resolver: options.resolver,
+      createClaimId: options.createClaimId,
+    });
+    this.pages = new Map(
+      [...options.persisted].map(([page, value]) => [
+        normalizeWikiPagePath(page),
+        { ...value, claims: cloneClaims(value.claims) },
+      ]),
+    );
+    this.issuePages = new Set(
       options.issues.map((issue) => normalizeWikiPagePath(issue.page)),
     );
-    for (const [page, persisted] of options.persisted) {
-      const normalizedPage = normalizeWikiPagePath(page);
-      if (this.pages.has(normalizedPage)) {
-        throw new ClaimSessionError(
-          `Duplicate persisted claim page: ${normalizedPage}`,
-        );
-      }
-      this.pages.set(normalizedPage, {
-        claims: cloneClaims(persisted.claims),
-        pendingMutation: Promise.resolve(),
-        revision: 0,
-        deleted: false,
-        requiresReconciliation: issuePages.has(normalizedPage),
-        pendingIssues: options.issues
-          .filter(
-            (issue) => normalizeWikiPagePath(issue.page) === normalizedPage,
-          )
-          .map(cloneGroundingIssue),
-      });
-    }
-    for (const page of issuePages) {
-      if (!this.pages.has(page)) {
-        this.pages.set(page, {
-          claims: [],
-          pendingMutation: Promise.resolve(),
-          revision: 0,
-          deleted: false,
-          requiresReconciliation: true,
-          pendingIssues: options.issues
-            .filter((issue) => normalizeWikiPagePath(issue.page) === page)
-            .map(cloneGroundingIssue),
-        });
-      }
-    }
+    this.orphanPages = [
+      ...new Set(options.orphanPages.map(normalizeWikiPagePath)),
+    ];
   }
 
   /**
-   * Validates, resolves, and atomically applies a claim mutation batch.
+   * Adds concise stale or unresolved annotations to an agent-facing page read.
    *
-   * @param input - Page and ordered claim operations.
-   * @returns Canonical page, new revision, and complete claim identifiers.
+   * @param pageInput - Candidate virtual OpenWiki page path.
+   * @param content - Markdown returned by the underlying filesystem read.
+   * @returns Original content with relevant grounding warnings appended.
    */
-  async updateClaims(input: UpdateClaimsInput): Promise<{
-    /**
-     * Canonical virtual page path.
-     */
-    page: string;
-
-    /**
-     * New run-scoped claim revision.
-     */
-    revision: number;
-
-    /**
-     * Complete stable claim identifiers after the mutation.
-     */
-    claimIds: string[];
-  }> {
-    const page = normalizeWikiPagePath(input.page);
-    const current = this.getOrCreatePage(page);
-    const previousMutation = current.pendingMutation;
-    let releaseMutation = (): void => undefined;
-    current.pendingMutation = new Promise<void>((resolve) => {
-      releaseMutation = resolve;
-    });
-    await previousMutation;
-
-    try {
-      current.claims = await applyClaimOperations({
-        claims: current.claims,
-        operations: input.operations,
-        resolver: this.resolver,
-        createClaimId: this.createClaimId,
-      });
-      current.revision += 1;
-      current.fetchedRevision = undefined;
-      current.writtenRevision = undefined;
-      current.deleted = false;
-      current.requiresReconciliation = true;
-      const targetedClaimIds = new Set(
-        input.operations.flatMap((operation) =>
-          operation.op === "add" ? [] : [operation.id],
-        ),
-      );
-      current.pendingIssues = current.pendingIssues.filter(
-        (issue) =>
-          issue.claimId === undefined || !targetedClaimIds.has(issue.claimId),
-      );
-      return {
-        page,
-        revision: current.revision,
-        claimIds: current.claims.map((claim) => claim.id),
-      };
-    } finally {
-      releaseMutation();
-    }
+  async augmentRead(pageInput: string, content: string): Promise<string> {
+    const warnings = await this.getReadWarnings(pageInput);
+    return warnings ? `${content}\n\n${warnings}` : content;
   }
 
   /**
-   * Returns and records the authoritative claim revision used for page writing.
+   * Creates model-facing warnings without exposing internal Claim metadata.
    *
-   * @param pageInput - Virtual generated-page path.
-   * @returns Complete cloned claim state and current revision.
+   * @param pageInput - Candidate virtual OpenWiki page path.
+   * @returns Warning blocks for stale grounding, or `null` when none apply.
    */
-  fetchClaims(pageInput: string): FetchClaimsResult {
+  async getReadWarnings(pageInput: string): Promise<string | null> {
+    if (!isGroundedWikiPage(pageInput)) return null;
     const page = normalizeWikiPagePath(pageInput);
-    const state = this.getOrCreatePage(page);
-    state.fetchedRevision = state.revision;
-    return {
-      revision: state.revision,
-      claims: cloneClaims(state.claims),
-    };
-  }
+    const persisted = this.pages.get(page);
+    if (!persisted) return null;
 
-  /**
-   * Returns factual constraints for an OpenWiki-owned translation.
-   *
-   * A code-owned translation may bypass the agent fetch tool only when the page
-   * existed in valid persisted state and deterministic preflight found no issue.
-   *
-   * @param pageInput - Virtual generated-page path.
-   * @returns Complete cloned claims, or `null` when the agent must reconcile it.
-   */
-  getOwnedTranslationClaims(pageInput: string): Claim[] | null {
-    const page = normalizeWikiPagePath(pageInput);
-    const state = this.pages.get(page);
-    if (!state || state.requiresReconciliation) {
-      return null;
-    }
-    return cloneClaims(state.claims);
-  }
-
-  /**
-   * Verifies that the agent fetched the exact current revision before a page write.
-   *
-   * @param pageInput - Virtual generated-page path.
-   */
-  assertReadyForWrite(pageInput: string): void {
-    const page = normalizeWikiPagePath(pageInput);
-    const state = this.getOrCreatePage(page);
-    if (state.fetchedRevision !== state.revision) {
-      throw new ClaimSessionError(
-        `Call fetch_claims for ${page} before writing or deleting it.`,
-      );
-    }
-  }
-
-  /**
-   * Verifies fetch ordering and an empty claim set before page deletion.
-   *
-   * @param pageInput - Virtual generated-page path.
-   */
-  assertReadyForDeletion(pageInput: string): void {
-    const page = normalizeWikiPagePath(pageInput);
-    this.assertReadyForWrite(page);
-    const state = this.getOrCreatePage(page);
-    if (state.claims.length > 0) {
-      throw new ClaimSessionError(
-        `Delete all claims for ${page} with update_claims before deleting the page. Its empty authoritative result authorizes immediate deletion.`,
-      );
-    }
-  }
-
-  /**
-   * Records a successful agent Markdown write at the fetched revision.
-   *
-   * @param pageInput - Virtual generated-page path.
-   */
-  recordWrite(pageInput: string): void {
-    const page = normalizeWikiPagePath(pageInput);
-    this.assertReadyForWrite(page);
-    const state = this.getOrCreatePage(page);
-    state.writtenRevision = state.revision;
-    state.deleted = false;
-    this.recordPageReconciliation(state);
-  }
-
-  /**
-   * Records a successful deletion after the agent removed every page claim.
-   *
-   * @param pageInput - Virtual generated-page path.
-   */
-  recordDeletion(pageInput: string): void {
-    const page = normalizeWikiPagePath(pageInput);
-    this.assertReadyForDeletion(page);
-    const state = this.getOrCreatePage(page);
-    state.writtenRevision = state.revision;
-    state.deleted = true;
-    this.recordPageReconciliation(state);
-  }
-
-  /**
-   * Records a Claims-constrained OpenWiki-owned translation.
-   *
-   * This records only the code-owned write; a later agent edit still requires
-   * its own `fetch_claims` call.
-   *
-   * @param pageInput - Virtual generated-page path.
-   */
-  recordOwnedTranslation(pageInput: string): void {
-    const page = normalizeWikiPagePath(pageInput);
-    if (this.getOwnedTranslationClaims(page) === null) {
-      throw new ClaimSessionError(
-        `Cannot translate ${page} outside agent reconciliation.`,
-      );
-    }
-    const state = this.pages.get(page);
-    if (!state) {
-      throw new ClaimSessionError(`Missing working state for ${page}.`);
-    }
-    state.fetchedRevision = undefined;
-    state.writtenRevision = state.revision;
-    state.deleted = false;
-  }
-
-  /**
-   * Returns every page that still prevents deterministic run completion.
-   *
-   * Fetching Claims does not discharge an obligation. Claim-level issues leave
-   * the ledger only after a successful update or deletion, and the page leaves
-   * only after a successful write or deletion at the final fetched revision.
-   *
-   * @returns Stable-order cloned reconciliation obligations.
-   */
-  async getOutstandingReconciliation(): Promise<ReconciliationObligation[]> {
-    const outstanding: ReconciliationObligation[] = [];
-
-    for (const [page, state] of this.pages) {
-      await state.pendingMutation;
-      if (!state.requiresReconciliation) {
-        continue;
-      }
-      outstanding.push({
-        page,
-        issues: state.pendingIssues.map(cloneGroundingIssue),
-        requiresPageWrite:
-          state.writtenRevision !== state.revision ||
-          state.pendingIssues.length > 0,
-      });
-    }
-
-    return outstanding.sort((left, right) =>
-      left.page.localeCompare(right.page),
-    );
-  }
-
-  /**
-   * Persists pages synchronized during this run and reports unfinished work.
-   *
-   * Unfinished pages keep their prior sidecars so deterministic preflight can
-   * surface them again on a future update. Every eligible completed page is
-   * rechecked against current evidence and finalized Markdown before any
-   * sidecars are mutated.
-   *
-   * @param store - OpenWiki-owned claim persistence.
-   * @returns Stable-order reconciliation work left unfinished by the agent.
-   */
-  async finalize(store: ClaimsStore): Promise<ReconciliationObligation[]> {
-    const outstanding = await this.getOutstandingReconciliation();
-    const outstandingPages = new Set(outstanding.map((item) => item.page));
-    const ready: FinalizablePage[] = [];
-
-    for (const [page, state] of this.pages) {
-      await state.pendingMutation;
-      if (
-        outstandingPages.has(page) ||
-        state.writtenRevision !== state.revision
-      ) {
-        continue;
-      }
-      await this.assertEvidenceStillCurrent(page, state.claims);
-      ready.push({
-        page,
-        state,
-        pageVersion: state.deleted ? undefined : await store.hashPage(page),
-      });
-    }
-
-    for (const orphan of this.orphanPages) {
-      await store.deletePage(orphan);
-    }
-
-    for (const item of ready) {
-      if (item.state.deleted) {
-        await store.deletePage(item.page);
-        continue;
-      }
-      if (!item.pageVersion) {
-        throw new ClaimSessionError(
-          `Missing finalized page version for ${item.page}.`,
-        );
-      }
-      await store.writePage(item.page, {
-        schemaVersion: CODE_CLAIMS_SCHEMA_VERSION,
-        pageVersion: item.pageVersion,
-        claims: cloneClaims(item.state.claims),
-      });
-    }
-    return outstanding;
-  }
-
-  /**
-   * Verifies that a page's evidence still matches the versions accepted this run.
-   *
-   * @param page - Canonical virtual generated-page path.
-   * @param claims - Complete claims about to be persisted.
-   */
-  private async assertEvidenceStillCurrent(
-    page: string,
-    claims: readonly Claim[],
-  ): Promise<void> {
-    for (const claim of claims) {
+    const warnings: string[] = [];
+    for (const claim of persisted.claims) {
+      const changed: string[] = [];
+      const unresolved: string[] = [];
       for (const evidence of claim.evidence) {
         const current = await this.resolver.resolve(evidence.resource);
-        if (!current) {
-          throw new ClaimSessionError(
-            `Evidence disappeared before finalizing ${page}: ${evidence.resource}`,
+        if (!current) unresolved.push(evidence.resource);
+        else if (current.evidence.version !== evidence.version) {
+          changed.push(evidence.resource);
+        }
+      }
+      if (changed.length > 0 || unresolved.length > 0) {
+        const reason =
+          unresolved.length > 0
+            ? "its supporting source can no longer be resolved"
+            : "its supporting source changed";
+        warnings.push(
+          `<grounding-warning>\nThis statement may be stale because ${reason}:\n${claim.statement}\n${[
+            ...unresolved,
+            ...changed,
+          ].join("\n")}\n</grounding-warning>`,
+        );
+      }
+    }
+
+    let anchorsOutOfSync = false;
+    if (warnings.length === 0 && this.issuePages.has(page)) {
+      const markdown = await this.store.readPage(page);
+      anchorsOutOfSync = persisted.claims.some(
+        (claim) => countExactOccurrences(markdown, claim.statement) !== 1,
+      );
+    }
+    if (anchorsOutOfSync) {
+      warnings.push(
+        "<grounding-warning>\nGrounding for this page is out of sync with its prose. Review factual statements against repository evidence when editing this page.\n</grounding-warning>",
+      );
+    }
+    return warnings.length === 0 ? null : warnings.join("\n\n");
+  }
+
+  /**
+   * Writes content and its compiled grounding as one recoverable operation.
+   *
+   * Non-OpenWiki files pass directly to the underlying backend.
+   *
+   * @param backend - Guarded filesystem backend used by the agent.
+   * @param pageInput - Destination virtual path.
+   * @param content - Complete resulting file content.
+   * @param grounding - Transient factual grounding supplied with the write.
+   * @returns Underlying backend write result.
+   */
+  async write(
+    backend: BackendProtocolV2,
+    pageInput: string,
+    content: string,
+    grounding: readonly GroundingInput[],
+  ): Promise<WriteResult> {
+    if (!isGroundedWikiPage(pageInput))
+      return backend.write(pageInput, content);
+    const page = normalizeWikiPagePath(pageInput);
+    return this.serialize(page, async () => {
+      assertNoSerializedGrounding(content, "write_file content");
+      const previous = await readExistingText(backend, page);
+      const compiled = await this.compiler.compile(
+        this.pages.get(page)?.claims ?? [],
+        content,
+        grounding,
+      );
+      const result = await backend.write(page, content);
+      if (result.error) return result;
+      await this.commitOrRollback(backend, page, previous, content, compiled);
+      return result;
+    });
+  }
+
+  /**
+   * Applies an exact edit and recompiles grounding against the resulting page.
+   *
+   * @param backend - Guarded filesystem backend used by the agent.
+   * @param pageInput - Edited virtual path.
+   * @param oldString - Exact text to replace.
+   * @param newString - Replacement text.
+   * @param replaceAll - Whether to replace every occurrence.
+   * @param grounding - Transient grounding introduced by the replacement.
+   * @returns Underlying backend edit result.
+   */
+  async edit(
+    backend: BackendProtocolV2,
+    pageInput: string,
+    oldString: string,
+    newString: string,
+    replaceAll: boolean,
+    grounding: readonly GroundingInput[],
+  ): Promise<EditResult> {
+    if (!isGroundedWikiPage(pageInput)) {
+      return backend.edit(pageInput, oldString, newString, replaceAll);
+    }
+    const page = normalizeWikiPagePath(pageInput);
+    return this.serialize(page, async () => {
+      assertNoSerializedGrounding(newString, "edit_file new_string");
+      const previous = await readExistingText(backend, page);
+      if (previous === null) return { error: `File not found: ${page}` };
+      const occurrences = countExactOccurrences(previous, oldString);
+      if (oldString.length === 0 || occurrences === 0) {
+        return { error: `String not found in ${page}` };
+      }
+      if (!replaceAll && occurrences > 1) {
+        return {
+          error: `String occurs ${occurrences} times in ${page}; provide a larger unique old_string or set replace_all.`,
+        };
+      }
+      const content = replaceAll
+        ? previous.replaceAll(oldString, newString)
+        : previous.replace(oldString, newString);
+      for (const entry of grounding) {
+        if (!newString.includes(entry.text)) {
+          throw new GroundingError(
+            `Grounding text for edit_file must occur in new_string: ${JSON.stringify(entry.text)}`,
           );
         }
-        if (current.evidence.version !== evidence.version) {
-          throw new ClaimSessionError(
-            `Evidence changed before finalizing ${page}: ${evidence.resource}`,
-          );
-        }
+      }
+      const compiled = await this.compiler.compile(
+        this.pages.get(page)?.claims ?? [],
+        content,
+        grounding,
+      );
+      const result = await backend.edit(page, oldString, newString, replaceAll);
+      if (result.error) return result;
+      await this.commitOrRollback(backend, page, previous, content, compiled);
+      return result;
+    });
+  }
+
+  /**
+   * Deletes a file and automatically removes its OpenWiki grounding sidecar.
+   *
+   * @param backend - Guarded filesystem backend used by the agent.
+   * @param pageInput - Deleted virtual path.
+   * @returns Underlying backend deletion result.
+   */
+  async delete(
+    backend: BackendProtocolV2,
+    pageInput: string,
+  ): Promise<DeleteResult> {
+    if (!isGroundedWikiPage(pageInput)) {
+      if (!backend.delete)
+        return { error: "Backend does not support deletion" };
+      return backend.delete(pageInput);
+    }
+    const page = normalizeWikiPagePath(pageInput);
+    return this.serialize(page, async () => {
+      const previous = await readExistingText(backend, page);
+      if (!backend.delete)
+        return { error: "Backend does not support deletion" };
+      const result = await backend.delete(page);
+      if (result.error) return result;
+      try {
+        await this.store.deletePage(page);
+        this.pages.delete(page);
+        this.issuePages.delete(page);
+      } catch (error) {
+        if (previous !== null) await backend.write(page, previous);
+        throw error;
+      }
+      return result;
+    });
+  }
+
+  /**
+   * Returns factual constraints for a safe internally owned translation.
+   *
+   * Internal Claim IDs and evidence versions are intentionally excluded from
+   * the translation model's context.
+   *
+   * @param pageInput - Candidate virtual OpenWiki page path.
+   * @returns Grounded statements, or `null` when preflight found page issues.
+   */
+  getTranslationStatements(pageInput: string): string[] | null {
+    if (!isGroundedWikiPage(pageInput)) return [];
+    const page = normalizeWikiPagePath(pageInput);
+    if (this.issuePages.has(page)) return null;
+    return (this.pages.get(page)?.claims ?? []).map((claim) => claim.statement);
+  }
+
+  /**
+   * Synchronizes sidecar anchors after an internally owned translation.
+   *
+   * @param pageInput - Translated virtual OpenWiki page path.
+   */
+  async recordOwnedTranslation(pageInput: string): Promise<void> {
+    if (!isGroundedWikiPage(pageInput)) return;
+    const page = normalizeWikiPagePath(pageInput);
+    const state = this.pages.get(page);
+    if (!state) return;
+    const content = await this.store.readPage(page);
+    const claims = retainAnchoredClaims(state.claims, content);
+    await this.persist(page, content, claims);
+  }
+
+  /**
+   * Synchronizes sidecars after OpenWiki-owned validators and removes orphans.
+   * Stale evidence is deliberately preserved as durable knowledge debt.
+   */
+  async finalize(): Promise<void> {
+    for (const orphan of this.orphanPages) await this.store.deletePage(orphan);
+    for (const [page, state] of this.pages) {
+      let content: string;
+      try {
+        content = await this.store.readPage(page);
+      } catch {
+        await this.store.deletePage(page);
+        continue;
+      }
+      const claims = retainAnchoredClaims(state.claims, content);
+      const pageVersion = hashMarkdown(content);
+      if (pageVersion !== state.pageVersion) {
+        await this.persist(page, content, claims);
       }
     }
   }
 
   /**
-   * Gets or initializes empty page state for a newly planned page.
+   * Validates accepted evidence and persists the sidecar, restoring Markdown
+   * when either step fails.
    *
-   * @param page - Canonical virtual generated-page path.
-   * @returns Mutable run-scoped page state.
+   * @param backend - Backend whose successful mutation may need rollback.
+   * @param page - Canonical virtual page path.
+   * @param previous - Page content before mutation, or `null` when absent.
+   * @param content - Complete content written by the mutation.
+   * @param compiled - Complete compiled Claim state for the content.
    */
-  private getOrCreatePage(page: string): WorkingPageState {
-    const existing = this.pages.get(page);
-    if (existing) {
-      return existing;
+  private async commitOrRollback(
+    backend: BackendProtocolV2,
+    page: string,
+    previous: string | null,
+    content: string,
+    compiled: CompiledGrounding,
+  ): Promise<void> {
+    try {
+      await this.compiler.assertEvidenceCurrent(page, compiled.groundedClaims);
+      await this.persist(page, content, compiled.claims);
+    } catch (error) {
+      const rollback =
+        previous === null
+          ? backend.delete
+            ? await backend.delete(page)
+            : { error: "Backend does not support rollback deletion" }
+          : await backend.write(page, previous);
+      if (rollback.error) {
+        throw new GroundingError(
+          `Claims persistence failed for ${page} and Markdown rollback also failed: ${rollback.error}`,
+        );
+      }
+      throw error;
     }
-    const created: WorkingPageState = {
-      claims: [],
-      pendingMutation: Promise.resolve(),
-      revision: 0,
-      deleted: false,
-      requiresReconciliation: true,
-      pendingIssues: [],
-    };
-    this.pages.set(page, created);
-    return created;
   }
 
   /**
-   * Clears page-level issues and closes a fully reconciled page obligation.
+   * Persists one synchronized page snapshot and advances run-local state.
    *
-   * @param state - Page state after a successful final write or deletion.
+   * @param page - Canonical virtual page path.
+   * @param content - Complete synchronized Markdown.
+   * @param claims - Complete Claim set anchored to the Markdown.
    */
-  private recordPageReconciliation(state: WorkingPageState): void {
-    state.pendingIssues = state.pendingIssues.filter(
-      (issue) => issue.claimId !== undefined,
-    );
-    if (state.pendingIssues.length === 0) {
-      state.requiresReconciliation = false;
+  private async persist(
+    page: string,
+    content: string,
+    claims: Claim[],
+  ): Promise<void> {
+    const next: PageClaims = {
+      schemaVersion: CODE_CLAIMS_SCHEMA_VERSION,
+      pageVersion: hashMarkdown(content),
+      claims: cloneClaims(claims),
+    };
+    await this.store.writePage(page, next);
+    this.pages.set(page, next);
+    this.issuePages.delete(page);
+  }
+
+  /**
+   * Serializes mutations to the same page while allowing unrelated pages to
+   * proceed concurrently.
+   */
+  private async serialize<Result>(
+    page: string,
+    operation: () => Promise<Result>,
+  ): Promise<Result> {
+    const previous = this.pending.get(page) ?? Promise.resolve();
+    let release = (): void => undefined;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.pending.set(page, current);
+    await previous;
+    try {
+      return await operation();
+    } finally {
+      release();
+      if (this.pending.get(page) === current) this.pending.delete(page);
     }
   }
 }
 
 /**
- * Clones one grounding issue across session ownership boundaries.
+ * Rejects model tool-protocol fragments before they can enter Markdown.
  *
- * @param issue - Grounding issue to clone.
- * @returns Structurally independent issue.
+ * A malformed provider tool call can place a later `grounding` parameter at
+ * the end of `content` or `new_string`. Rejecting that recognizable boundary is
+ * safer than silently publishing tool metadata as documentation.
+ *
+ * @param content - Candidate Markdown or replacement text.
+ * @param field - Tool field used in retry guidance.
  */
-function cloneGroundingIssue(issue: GroundingIssue): GroundingIssue {
-  return {
-    ...issue,
-    resources: issue.resources ? [...issue.resources] : undefined,
-  };
+function assertNoSerializedGrounding(content: string, field: string): void {
+  if (SERIALIZED_GROUNDING_PARAMETER.test(content)) {
+    throw new GroundingError(
+      `${field} contains serialized grounding tool metadata. Retry the call with content and grounding as separate arguments.`,
+    );
+  }
+}
+
+/**
+ * Reads an existing text file while distinguishing absence from backend
+ * failure.
+ */
+async function readExistingText(
+  backend: BackendProtocolV2,
+  page: string,
+): Promise<string | null> {
+  let result;
+  try {
+    result = await backend.readRaw(page);
+  } catch (error) {
+    const candidate = error as NodeJS.ErrnoException;
+    if (candidate.code === "ENOENT") return null;
+    throw error;
+  }
+  if (result.error) {
+    return /not found|does not exist|enoent/iu.test(result.error)
+      ? null
+      : Promise.reject(new GroundingError(result.error));
+  }
+  const content = result.data?.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) return content.join("\n");
+  throw new GroundingError(`Expected ${page} to be a text file.`);
 }

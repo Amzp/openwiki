@@ -2,6 +2,11 @@
  * Base error for deterministic Grounded Claims failures.
  */
 export class ClaimsError extends Error {
+  /**
+   * Creates a deterministic Claims failure.
+   *
+   * @param message - Human-readable failure detail.
+   */
   constructor(message: string) {
     super(message);
     this.name = "ClaimsError";
@@ -12,6 +17,11 @@ export class ClaimsError extends Error {
  * Reports invalid or unsafe claim persistence state.
  */
 export class ClaimsPersistenceError extends ClaimsError {
+  /**
+   * Creates a Claim persistence failure.
+   *
+   * @param message - Human-readable failure detail.
+   */
   constructor(message: string) {
     super(message);
     this.name = "ClaimsPersistenceError";
@@ -22,6 +32,11 @@ export class ClaimsPersistenceError extends ClaimsError {
  * Reports a malformed or unsafe evidence resource.
  */
 export class EvidenceResourceError extends ClaimsError {
+  /**
+   * Creates an invalid evidence-resource failure.
+   *
+   * @param message - Human-readable failure detail.
+   */
   constructor(message: string) {
     super(message);
     this.name = "EvidenceResourceError";
@@ -32,6 +47,11 @@ export class EvidenceResourceError extends ClaimsError {
  * Reports an operational failure while resolving otherwise valid evidence.
  */
 export class EvidenceResolutionError extends ClaimsError {
+  /**
+   * Creates an operational evidence-resolution failure.
+   *
+   * @param message - Human-readable failure detail.
+   */
   constructor(message: string) {
     super(message);
     this.name = "EvidenceResolutionError";
@@ -39,11 +59,16 @@ export class EvidenceResolutionError extends ClaimsError {
 }
 
 /**
- * Reports an invalid claim mutation or authoring-order violation.
+ * Reports invalid grounding supplied with an OpenWiki filesystem mutation.
  */
-export class ClaimSessionError extends ClaimsError {
+export class GroundingError extends ClaimsError {
+  /**
+   * Creates a model-correctable grounding failure.
+   *
+   * @param message - Human-readable failure detail.
+   */
   constructor(message: string) {
     super(message);
-    this.name = "ClaimSessionError";
+    this.name = "GroundingError";
   }
 }

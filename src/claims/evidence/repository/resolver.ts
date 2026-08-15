@@ -64,6 +64,11 @@ export class RepositoryEvidenceResolver implements EvidenceResolver {
    */
   private readonly adapters: Map<string, LanguageEvidenceAdapter>;
 
+  /**
+   * Creates a resolver for one repository and evidence-adapter set.
+   *
+   * @param options - Repository root, ignore rules, and language adapters.
+   */
   constructor(options: RepositoryEvidenceResolverOptions) {
     if (!path.isAbsolute(options.rootDir)) {
       throw new EvidenceResourceError(

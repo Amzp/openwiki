@@ -5,33 +5,23 @@ import type {
 import { OpenWikiIgnore } from "../../../agent/openwiki-ignore.js";
 import { runClaimsPreflight } from "./preflight.js";
 import { RepositoryEvidenceResolver } from "../../evidence/repository/resolver.js";
-import { ClaimSession } from "./session.js";
+import { GroundedWikiSession } from "./session.js";
 import { ClaimsStore } from "./store.js";
-import type { GroundingContext } from "./types.js";
+import type { GroundingSummary } from "./types.js";
 
 /**
  * Prepared repository Claims state for one init or update run.
  */
 export interface ClaimsRuntime {
   /**
-   * OpenWiki-owned sidecar persistence.
-   */
-  store: ClaimsStore;
-
-  /**
    * Run-scoped working state used by tools and finalization.
    */
-  session: ClaimSession;
+  session: GroundedWikiSession;
 
   /**
    * Compact deterministic reconciliation worklist.
    */
-  context: GroundingContext;
-
-  /**
-   * Whether grounding issues or orphan cleanup prevent an update no-op.
-   */
-  requiresAttention: boolean;
+  context: GroundingSummary;
 }
 
 /**
@@ -61,30 +51,40 @@ export async function prepareClaimsRuntime(
 
   if (command === "init") {
     return {
-      store,
-      session: new ClaimSession({
+      session: new GroundedWikiSession({
         resolver,
+        store,
         persisted: new Map(),
         issues: [],
         orphanPages: await store.discoverSidecarPages(),
       }),
-      context: { issues: [] },
-      requiresAttention: true,
+      context: emptyGroundingSummary(),
     };
   }
 
   const preflight = await runClaimsPreflight(store, resolver);
-  const session = new ClaimSession({
+  const session = new GroundedWikiSession({
     resolver,
+    store,
     persisted: preflight.persisted,
-    issues: preflight.context.issues,
+    issues: preflight.issues,
     orphanPages: preflight.orphanPages,
   });
   return {
-    store,
     session,
-    context: preflight.context,
-    requiresAttention:
-      preflight.context.issues.length > 0 || preflight.orphanPages.length > 0,
+    context: preflight.summary,
+  };
+}
+
+/**
+ * Returns the prompt-facing grounding state for a clean init run.
+ *
+ * @returns Empty aggregate grounding counts.
+ */
+function emptyGroundingSummary(): GroundingSummary {
+  return {
+    affectedPageCount: 0,
+    potentiallyStaleStatementCount: 0,
+    synchronizationIssueCount: 0,
   };
 }

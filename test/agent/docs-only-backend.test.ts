@@ -194,7 +194,7 @@ describe("OpenWikiLocalShellBackend", () => {
       "cat openwiki/.claims/page.json",
     );
     expect(claimsInspection.exitCode).toBe(1);
-    expect(claimsInspection.output).toContain("Claims state");
+    expect(claimsInspection.output).toContain("implementation-owned");
   });
 
   test("does not reserve personal-brain .claims paths", async () => {

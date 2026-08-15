@@ -96,7 +96,7 @@ describe("Claims agent graph integration", () => {
   });
 
   test.each(["init", "update"] as const)(
-    "registers Claims tools and middleware for repository %s",
+    "makes normal filesystem tools grounding-aware for repository %s",
     async (command) => {
       const cwd = await mkdtemp(path.join(tmpdir(), "openwiki-claims-agent-"));
       temporaryDirectories.push(cwd);
@@ -109,17 +109,19 @@ describe("Claims agent graph integration", () => {
       });
 
       const options = latestGraphOptions();
-      expect(options.tools.map((tool) => tool.name)).toEqual([
-        "delete_file",
+      expect(options.tools.map((tool) => tool.name)).toEqual(["delete_file"]);
+      expect(options.tools.map((tool) => tool.name)).not.toContain(
         "update_claims",
+      );
+      expect(options.tools.map((tool) => tool.name)).not.toContain(
         "fetch_claims",
-      ]);
+      );
       expect(options.middleware.map((middleware) => middleware.name)).toContain(
-        "OpenWikiClaimsAuthoringMiddleware",
+        "FilesystemMiddleware",
       );
       expect(
         options.middleware.map((middleware) => middleware.name),
-      ).not.toContain("OpenWikiClaimsCompletionMiddleware");
+      ).not.toContain("OpenWikiClaimsAuthoringMiddleware");
       expect(options.subagents).toHaveLength(command === "init" ? 3 : 0);
       if (command === "init") {
         expect(

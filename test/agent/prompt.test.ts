@@ -298,24 +298,18 @@ describe("createUserPrompt", () => {
       "repository",
       "/repo",
       {
-        issues: [
-          {
-            page: "/openwiki/architecture.md",
-            kind: "stale",
-            claimId: "claim_runtime",
-            resources: ["repo://src/agent/index.ts#runOpenWikiAgent"],
-          },
-        ],
+        affectedPageCount: 1,
+        potentiallyStaleStatementCount: 1,
+        synchronizationIssueCount: 0,
       },
     );
 
-    expect(prompt).toContain("Grounding issues that must be reconciled:");
-    expect(
-      prompt.indexOf("Grounding issues that must be reconciled:"),
-    ).toBeLessThan(prompt.indexOf("read /openwiki/.last-update.json"));
+    expect(prompt).toContain("Grounding awareness:");
     expect(prompt).toContain(
-      "- /openwiki/architecture.md: evidence-changed claim=claim_runtime resources=repo://src/agent/index.ts#runOpenWikiAgent",
+      "1 potentially stale grounded statement across 1 page",
     );
+    expect(prompt).not.toContain("claim_runtime");
+    expect(prompt).not.toContain("repo://src/agent/index.ts");
   });
 
   test("does not leak claim statements when no grounding work exists", () => {
@@ -325,27 +319,31 @@ describe("createUserPrompt", () => {
       null,
       "repository",
       "/repo",
-      { issues: [] },
+      {
+        affectedPageCount: 0,
+        potentiallyStaleStatementCount: 0,
+        synchronizationIssueCount: 0,
+      },
     );
 
     expect(prompt).toContain("No persisted grounding issues were detected.");
   });
 });
 
-describe("createSystemPrompt Claims workflow", () => {
-  test("combines Claims authoring with init-only breadth and QA reviewers", () => {
+describe("createSystemPrompt grounded filesystem workflow", () => {
+  test("keeps Claims internal while combining grounding with init reviewers", () => {
     for (const command of ["init", "update"] as const) {
       const prompt = createSystemPrompt(command, "repository");
 
-      expect(prompt).toContain("update_claims");
+      expect(prompt).not.toContain("update_claims");
+      expect(prompt).not.toContain("fetch_claims");
+      expect(prompt).toContain("write_file");
+      expect(prompt).toContain("grounding");
       if (command === "update") {
-        expect(prompt).toContain("fetch_claims");
         expect(prompt).toContain(
-          "Reconcile the supplied grounding worklist before general repository mapping",
+          "Claims are OpenWiki's internal compiled index",
         );
-        expect(prompt).toContain(
-          "Process the grounding worklist one page at a time",
-        );
+        expect(prompt).toContain("not a mandatory global work queue");
       }
       expect(prompt).toContain(
         "Never use execute to create, edit, move, or delete generated wiki files",
@@ -355,10 +353,8 @@ describe("createSystemPrompt Claims workflow", () => {
         expect(prompt).toContain("skeleton-critic");
         expect(prompt).toContain("wiki-question-finder");
         expect(prompt).toContain("wiki-answer-verifier");
-        expect(prompt).toContain(
-          "Update the canonical page's complete Claim set",
-        );
-        expect(prompt).toContain("subagents never mutate Claims or Markdown");
+        expect(prompt).toContain("include grounding for the factual prose");
+        expect(prompt).toContain("subagents never mutate Markdown");
       } else {
         expect(prompt).not.toContain("skeleton-critic");
         expect(prompt).not.toContain("wiki-question-finder");

@@ -108,6 +108,11 @@ export class TreeSitterLanguageAdapter implements LanguageEvidenceAdapter {
    */
   private readonly parser: Parser;
 
+  /**
+   * Creates a Tree-sitter adapter for one grammar and extension family.
+   *
+   * @param options - Adapter identity, supported extensions, and grammar.
+   */
   constructor(options: {
     /**
      * Stable adapter identifier included in persisted evidence versions.

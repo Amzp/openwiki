@@ -1,4 +1,4 @@
-import type { Claim, ClaimOperation } from "../../core/types.js";
+import type { Claim } from "../../core/types.js";
 
 /**
  * Current persisted code-brain sidecar schema version.
@@ -26,43 +26,21 @@ export interface PageClaims {
 }
 
 /**
- * Input accepted by the code-brain `update_claims` tool.
+ * Transient authoring metadata accepted with a Markdown write or edit.
+ *
+ * OpenWiki compiles this input into its internal Claim representation; the
+ * input itself is never persisted.
  */
-export interface UpdateClaimsInput {
+export interface GroundingInput {
   /**
-   * Virtual generated-page path below `/openwiki`.
+   * Exact prose that occurs once in the resulting Markdown.
    */
-  page: string;
+  text: string;
 
   /**
-   * Atomic batch of mutations to validate and apply together.
+   * Repository evidence identities supporting the exact prose.
    */
-  operations: ClaimOperation[];
-}
-
-/**
- * Input accepted by the code-brain `fetch_claims` tool.
- */
-export interface FetchClaimsInput {
-  /**
-   * Virtual generated-page path below `/openwiki`.
-   */
-  page: string;
-}
-
-/**
- * Result returned by the code-brain `fetch_claims` tool.
- */
-export interface FetchClaimsResult {
-  /**
-   * Current run-scoped claim revision for authoring-order validation.
-   */
-  revision: number;
-
-  /**
-   * Complete working claim set for the requested page.
-   */
-  claims: Claim[];
+  evidence: string[];
 }
 
 /**
@@ -72,7 +50,7 @@ export type GroundingIssueKind =
   "stale" | "unresolved" | "ungrounded-page" | "out-of-sync-page";
 
 /**
- * Compact prompt-facing code-brain grounding issue.
+ * Internal deterministic grounding issue.
  */
 export interface GroundingIssue {
   /**
@@ -101,34 +79,24 @@ export interface GroundingIssue {
 }
 
 /**
- * Deterministic Claims input supplied to a code-brain update agent.
+ * Compact prompt-facing summary of deterministic preflight findings.
+ *
+ * Internal Claim IDs, evidence versions, and page-level worklists deliberately
+ * do not cross this boundary.
  */
-export interface GroundingContext {
+export interface GroundingSummary {
   /**
-   * Compact, stable-order reconciliation worklist.
+   * Number of pages with at least one deterministic grounding issue.
    */
-  issues: GroundingIssue[];
-}
-
-/**
- * Outstanding deterministic reconciliation work for one generated page.
- */
-export interface ReconciliationObligation {
-  /**
-   * Generated page that may not yet finish the run.
-   */
-  page: string;
+  affectedPageCount: number;
 
   /**
-   * Original preflight issues whose claims still require mutation.
-   *
-   * @default an empty array when claim mutations are complete but the final
-   * page write is still missing.
+   * Number of Claims whose evidence changed or no longer resolves.
    */
-  issues: GroundingIssue[];
+  potentiallyStaleStatementCount: number;
 
   /**
-   * Whether the page still requires a final fetch followed by a write or deletion.
+   * Number of page or prose-anchor synchronization findings.
    */
-  requiresPageWrite: boolean;
+  synchronizationIssueCount: number;
 }

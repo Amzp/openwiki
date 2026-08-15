@@ -2,7 +2,7 @@ import { describe, expect, test } from "vitest";
 import {
   ClaimsError,
   ClaimsPersistenceError,
-  ClaimSessionError,
+  GroundingError,
   EvidenceResolutionError,
   EvidenceResourceError,
 } from "../../../src/claims/core/errors.ts";
@@ -13,7 +13,7 @@ describe("Claims errors", () => {
       ErrorType: ClaimsPersistenceError,
       expectedName: "ClaimsPersistenceError",
     },
-    { ErrorType: ClaimSessionError, expectedName: "ClaimSessionError" },
+    { ErrorType: GroundingError, expectedName: "GroundingError" },
     {
       ErrorType: EvidenceResolutionError,
       expectedName: "EvidenceResolutionError",

@@ -1,5 +1,6 @@
 import type { EvidenceResolver, ResolvedEvidence } from "../../core/types.js";
-import type { GroundingContext, GroundingIssue, PageClaims } from "./types.js";
+import { countExactOccurrences } from "./document.js";
+import type { GroundingIssue, GroundingSummary, PageClaims } from "./types.js";
 import { ClaimsStore } from "./store.js";
 
 /**
@@ -7,9 +8,14 @@ import { ClaimsStore } from "./store.js";
  */
 export interface ClaimsPreflightResult {
   /**
-   * Compact prompt-facing reconciliation worklist.
+   * Stable-order internal issue inventory.
    */
-  context: GroundingContext;
+  issues: GroundingIssue[];
+
+  /**
+   * Compact issue counts safe to include in the agent prompt.
+   */
+  summary: GroundingSummary;
 
   /**
    * Valid persisted sidecars keyed by virtual page path.
@@ -73,7 +79,16 @@ export async function runClaimsPreflight(
       issues.push({ page, kind: "out-of-sync-page" });
     }
 
+    const markdown = await store.readPage(page);
+
     for (const claim of pageClaims.claims) {
+      if (countExactOccurrences(markdown, claim.statement) !== 1) {
+        issues.push({
+          page,
+          kind: "out-of-sync-page",
+          claimId: claim.id,
+        });
+      }
       const changedResources: string[] = [];
       const unresolvedResources: string[] = [];
 
@@ -107,9 +122,31 @@ export async function runClaimsPreflight(
   issues.sort(compareGroundingIssues);
   orphanPages.sort((left, right) => left.localeCompare(right));
   return {
-    context: { issues },
+    issues,
+    summary: summarizeGroundingIssues(issues),
     persisted,
     orphanPages,
+  };
+}
+
+/**
+ * Reduces internal findings to the counts exposed at update startup.
+ *
+ * @param issues - Complete deterministic preflight findings.
+ * @returns Aggregate prompt-facing grounding counts.
+ */
+function summarizeGroundingIssues(
+  issues: readonly GroundingIssue[],
+): GroundingSummary {
+  const affectedPages = new Set(issues.map((issue) => issue.page));
+  const potentiallyStaleStatementCount = issues.filter(
+    (issue) => issue.kind === "stale" || issue.kind === "unresolved",
+  ).length;
+
+  return {
+    affectedPageCount: affectedPages.size,
+    potentiallyStaleStatementCount,
+    synchronizationIssueCount: issues.length - potentiallyStaleStatementCount,
   };
 }
 

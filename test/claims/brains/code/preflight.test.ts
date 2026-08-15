@@ -98,7 +98,7 @@ describe("runClaimsPreflight", () => {
 
     const result = await runClaimsPreflight(store, createResolver(new Map()));
 
-    expect(result.context.issues).toEqual([
+    expect(result.issues).toEqual([
       { page: "/openwiki/quickstart.md", kind: "ungrounded-page" },
     ]);
     expect(result.persisted.size).toBe(0);
@@ -106,7 +106,10 @@ describe("runClaimsPreflight", () => {
 
   test("reports no issue for synchronized empty claims and one issue after a Markdown edit", async () => {
     const page = "/openwiki/page.md";
-    await writePage(page, "# Page\n");
+    await writePage(
+      page,
+      "# Page\n\nA stale fact.\n\nA stale file-backed fact.\n\nA partially unresolved fact.\n",
+    );
     const store = new ClaimsStore(rootDir);
     await store.writePage(page, await pageClaims(store, page, []));
 
@@ -117,10 +120,8 @@ describe("runClaimsPreflight", () => {
     await writePage(page, "# Page changed\n");
     const changed = await runClaimsPreflight(store, createResolver(new Map()));
 
-    expect(synchronized.context.issues).toEqual([]);
-    expect(changed.context.issues).toEqual([
-      { page, kind: "out-of-sync-page" },
-    ]);
+    expect(synchronized.issues).toEqual([]);
+    expect(changed.issues).toEqual([{ page, kind: "out-of-sync-page" }]);
   });
 
   test("classifies stale and unresolved claims with unresolved precedence", async () => {
@@ -128,7 +129,10 @@ describe("runClaimsPreflight", () => {
     const staleResource = "repo://src/stale.ts#value";
     const staleFileResource = "repo://src/stale-file.ts";
     const missingResource = "repo://src/missing.ts#value";
-    await writePage(page, "# Page\n");
+    await writePage(
+      page,
+      "# Page\n\nA stale fact.\n\nA stale file-backed fact.\n\nA partially unresolved fact.\n",
+    );
     const store = new ClaimsStore(rootDir);
     await store.writePage(
       page,
@@ -165,7 +169,7 @@ describe("runClaimsPreflight", () => {
 
     const result = await runClaimsPreflight(store, resolver);
 
-    expect(result.context.issues).toEqual([
+    expect(result.issues).toEqual([
       {
         page,
         kind: "stale",
@@ -250,9 +254,7 @@ describe("runClaimsPreflight", () => {
 
     const result = await runClaimsPreflight(store, createResolver(new Map()));
 
-    expect(result.context.issues).toEqual([
-      { page: newPage, kind: "ungrounded-page" },
-    ]);
+    expect(result.issues).toEqual([{ page: newPage, kind: "ungrounded-page" }]);
     expect(result.orphanPages).toEqual([oldPage]);
     await expect(store.loadPage(oldPage)).resolves.not.toBeNull();
   });
@@ -261,7 +263,7 @@ describe("runClaimsPreflight", () => {
     const alpha = "/openwiki/alpha.md";
     const zeta = "/openwiki/zeta.md";
     const zetaResource = "repo://src/zeta.ts#value";
-    await writePage(zeta, "# Zeta\n");
+    await writePage(zeta, "# Zeta\n\nA fact.\n");
     await writePage(alpha, "# Alpha\n");
     const store = new ClaimsStore(rootDir);
     await store.writePage(
@@ -274,7 +276,7 @@ describe("runClaimsPreflight", () => {
         },
       ]),
     );
-    await writePage(zeta, "# Zeta changed\n");
+    await writePage(zeta, "# Zeta changed\n\nA fact.\n");
 
     const result = await runClaimsPreflight(
       store,
@@ -283,7 +285,7 @@ describe("runClaimsPreflight", () => {
       ),
     );
 
-    expect(result.context.issues).toEqual([
+    expect(result.issues).toEqual([
       { page: alpha, kind: "ungrounded-page" },
       { page: zeta, kind: "out-of-sync-page" },
       {

@@ -1,5 +1,5 @@
 import type { OpenWikiIgnore } from "./openwiki-ignore.js";
-import type { GroundingContext } from "../claims/brains/code/types.js";
+import type { GroundingSummary } from "../claims/brains/code/types.js";
 import { CODE_SYSTEM_PROMPTS, CODE_USER_PROMPTS } from "./prompts/code.js";
 import {
   PERSONAL_SYSTEM_PROMPTS,
@@ -59,7 +59,7 @@ export function createSystemPrompt(
  * @param userMessage - Optional user instruction.
  * @param outputMode - Current output target.
  * @param runtimeRoot - Optional host runtime root.
- * @param groundingContext - Optional deterministic Claims worklist.
+ * @param groundingContext - Optional deterministic grounding awareness.
  * @returns Fully substituted user prompt.
  */
 export function createUserPrompt(
@@ -68,7 +68,7 @@ export function createUserPrompt(
   userMessage: string | null = null,
   outputMode: OpenWikiOutputMode = "local-wiki",
   runtimeRoot?: string,
-  groundingContext?: GroundingContext,
+  groundingContext?: GroundingSummary,
 ): string {
   const template =
     outputMode === "repository"
@@ -94,26 +94,20 @@ export function createUserPrompt(
 }
 
 /**
- * Formats deterministic grounding issues without injecting every claim statement.
+ * Formats a compact awareness summary without exposing internal Claim state.
  *
  * @param context - Optional preflight worklist.
  * @returns Compact prompt section.
  */
-function formatGroundingContext(context: GroundingContext | undefined): string {
-  if (!context || context.issues.length === 0) {
+function formatGroundingContext(context: GroundingSummary | undefined): string {
+  if (!context || context.affectedPageCount === 0) {
     return "No persisted grounding issues were detected.";
   }
-
-  return context.issues
-    .map((issue) => {
-      const kind = issue.kind === "stale" ? "evidence-changed" : issue.kind;
-      const claim = issue.claimId ? ` claim=${issue.claimId}` : "";
-      const resources = issue.resources?.length
-        ? ` resources=${issue.resources.join(",")}`
-        : "";
-      return `- ${issue.page}: ${kind}${claim}${resources}`;
-    })
-    .join("\n");
+  const prefix =
+    context.potentiallyStaleStatementCount === 0
+      ? "Grounding may be out of sync"
+      : `${context.potentiallyStaleStatementCount} potentially stale grounded statement${context.potentiallyStaleStatementCount === 1 ? "" : "s"}`;
+  return `${prefix} across ${context.affectedPageCount} page${context.affectedPageCount === 1 ? "" : "s"}. Exact warnings will appear when an affected page is read; this knowledge debt does not have to be cleared in this run.`;
 }
 
 export function formatRuntimeRootInstruction(

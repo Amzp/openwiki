@@ -1,682 +1,338 @@
-import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  rm,
-  unlink,
-  writeFile,
-} from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { ClaimSession } from "../../../../src/claims/brains/code/session.ts";
-import { runClaimsPreflight } from "../../../../src/claims/brains/code/preflight.ts";
+import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { OpenWikiLocalShellBackend } from "../../../../src/agent/docs-only-backend.ts";
+import { GroundedWikiSession } from "../../../../src/claims/brains/code/session.ts";
 import { ClaimsStore } from "../../../../src/claims/brains/code/store.ts";
 import type { PageClaims } from "../../../../src/claims/brains/code/types.ts";
-import { ClaimSessionError } from "../../../../src/claims/core/errors.ts";
 import type {
-  Claim,
   EvidenceResolver,
   ResolvedEvidence,
 } from "../../../../src/claims/core/types.ts";
 
-/**
- * Valid page version used where current Markdown bytes are irrelevant.
- */
-const FIXTURE_PAGE_VERSION = `sha256:${"a".repeat(64)}`;
+const PAGE = "/openwiki/page.md";
+const RESOURCE = "repo://src/queue.ts#dequeue";
+const OTHER_RESOURCE = "repo://src/queue.ts#enqueue";
+const FIFO = "Tasks are processed FIFO.";
+const PRIORITY = "Tasks are selected according to configured priority.";
+const OUTSIDE = "The queue accepts tasks.";
 
-/**
- * Existing persisted claim fixture.
- */
-const EXISTING_CLAIM: Claim = {
-  id: "claim_existing",
-  statement: "The feature is enabled.",
-  evidence: [
-    {
-      resource: "memory://feature",
-      version: "revision:1",
-    },
-  ],
-};
-
-/**
- * Creates a deterministic memory evidence resolver.
- *
- * @param outcomes - Resolution outcomes keyed by resource.
- * @returns Generic resolver for session tests.
- */
-function createResolver(
-  outcomes: ReadonlyMap<string, ResolvedEvidence | null | Error>,
-): EvidenceResolver {
-  return {
-    resolve(resource: string): Promise<ResolvedEvidence | null> {
-      const outcome = outcomes.get(resource);
-      if (outcome instanceof Error) {
-        return Promise.reject(outcome);
-      }
-      return Promise.resolve(outcome ?? null);
-    },
-  };
-}
-
-/**
- * Creates resolved memory evidence.
- *
- * @param resource - Stable evidence resource.
- * @param version - Current evidence version.
- * @returns Resolved evidence record.
- */
-function resolved(resource: string, version: string): ResolvedEvidence {
-  return {
-    evidence: { resource, version },
-    content: `content for ${resource}`,
-  };
-}
-
-/**
- * Creates valid persisted state for one claim set.
- *
- * @param claims - Complete persisted claim set.
- * @param pageVersion - Synchronized page hash.
- * @returns Valid page claims.
- */
-function persistedClaims(
-  claims: Claim[],
-  pageVersion = FIXTURE_PAGE_VERSION,
-): PageClaims {
-  return { schemaVersion: 1, pageVersion, claims };
-}
-
-describe("ClaimSession", () => {
+describe("GroundedWikiSession", () => {
   let rootDir: string;
+  let store: ClaimsStore;
+  let backend: OpenWikiLocalShellBackend;
+  let versions: Map<string, string>;
+  let resolver: EvidenceResolver;
 
   beforeEach(async () => {
-    rootDir = await mkdtemp(path.join(tmpdir(), "openwiki-session-"));
+    rootDir = await mkdtemp(path.join(tmpdir(), "openwiki-grounded-session-"));
+    store = new ClaimsStore(rootDir);
+    backend = new OpenWikiLocalShellBackend({
+      docsOnly: true,
+      outputMode: "repository",
+      rootDir,
+      virtualMode: true,
+    });
+    versions = new Map([
+      [RESOURCE, "version:1"],
+      [OTHER_RESOURCE, "version:1"],
+    ]);
+    resolver = {
+      resolve(resource): Promise<ResolvedEvidence | null> {
+        const version = versions.get(resource);
+        return Promise.resolve(
+          version
+            ? { evidence: { resource, version }, content: `source:${version}` }
+            : null,
+        );
+      },
+    };
   });
 
   afterEach(async () => {
     await rm(rootDir, { force: true, recursive: true });
   });
 
-  /**
-   * Writes one generated Markdown page.
-   *
-   * @param page - Virtual page path.
-   * @param content - Complete Markdown contents.
-   */
-  async function writePage(page: string, content: string): Promise<void> {
-    const absolute = path.join(rootDir, page.replace(/^\/+/u, ""));
-    await mkdir(path.dirname(absolute), { recursive: true });
-    await writeFile(absolute, content, "utf8");
+  function session(
+    persisted: Map<string, PageClaims> = new Map(),
+    customResolver = resolver,
+  ): GroundedWikiSession {
+    let id = 0;
+    return new GroundedWikiSession({
+      createClaimId: () => `claim_${++id}`,
+      issues: [],
+      orphanPages: [],
+      persisted,
+      resolver: customResolver,
+      store,
+    });
   }
 
-  test("fetches cloned state and authorizes only the current revision", () => {
-    const page = "/openwiki/page.md";
-    const session = new ClaimSession({
-      resolver: createResolver(new Map()),
-      persisted: new Map([[page, persistedClaims([EXISTING_CLAIM])]]),
-      issues: [],
-      orphanPages: [],
-    });
+  async function seed(
+    content: string,
+    claims: PageClaims["claims"],
+  ): Promise<Map<string, PageClaims>> {
+    const file = path.join(rootDir, "openwiki/page.md");
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, content, "utf8");
+    const pageClaims: PageClaims = {
+      schemaVersion: 1,
+      pageVersion: await store.hashPage(PAGE),
+      claims,
+    };
+    await store.writePage(PAGE, pageClaims);
+    return new Map([[PAGE, pageClaims]]);
+  }
 
-    expect(() => session.assertReadyForWrite(page)).toThrow(ClaimSessionError);
-    const fetched = session.fetchClaims(page);
-    fetched.claims[0].statement = "Mutated outside the session.";
-    fetched.claims[0].evidence[0].version = "mutated";
+  test("validates exact grounding, resolves evidence, and persists page plus sidecar", async () => {
+    const claims = session();
+    const content = `# Queue\n\n${PRIORITY}\n`;
 
-    expect(fetched.revision).toBe(0);
-    expect(session.getOwnedTranslationClaims(page)).toEqual([EXISTING_CLAIM]);
-    expect(() => session.assertReadyForWrite(page)).not.toThrow();
-  });
+    await claims.write(backend, PAGE, content, [
+      { text: PRIORITY, evidence: [RESOURCE] },
+    ]);
 
-  test("preserves stable IDs and invalidates an earlier fetch after mutation", async () => {
-    const page = "/openwiki/page.md";
-    const resource = "memory://feature";
-    const session = new ClaimSession({
-      resolver: createResolver(
-        new Map([[resource, resolved(resource, "revision:2")]]),
-      ),
-      persisted: new Map([[page, persistedClaims([EXISTING_CLAIM])]]),
-      issues: [],
-      orphanPages: [],
-    });
-    session.fetchClaims(page);
-
-    const result = await session.updateClaims({
-      page,
-      operations: [
+    await expect(store.loadPage(PAGE)).resolves.toEqual({
+      schemaVersion: 1,
+      pageVersion: await store.hashPage(PAGE),
+      claims: [
         {
-          op: "update",
-          id: "claim_existing",
-          statement: "The feature is disabled.",
-          evidence: [{ resource }],
+          id: "claim_1",
+          statement: PRIORITY,
+          evidence: [{ resource: RESOURCE, version: "version:1" }],
         },
       ],
     });
-
-    expect(result).toEqual({
-      page,
-      revision: 1,
-      claimIds: ["claim_existing"],
-    });
-    expect(() => session.assertReadyForWrite(page)).toThrow(ClaimSessionError);
-    expect(session.fetchClaims(page).claims[0]?.id).toBe("claim_existing");
-  });
-
-  test("serializes concurrent mutations on the same page", async () => {
-    const page = "/openwiki/page.md";
-    const firstResource = "memory://first";
-    const secondResource = "memory://second";
-    const generatedIds = ["claim_first", "claim_second"];
-    const session = new ClaimSession({
-      resolver: createResolver(
-        new Map([
-          [firstResource, resolved(firstResource, "revision:1")],
-          [secondResource, resolved(secondResource, "revision:1")],
-        ]),
-      ),
-      persisted: new Map(),
-      issues: [],
-      orphanPages: [],
-      createClaimId: () => generatedIds.shift() ?? "claim_fallback",
-    });
-
-    const results = await Promise.all([
-      session.updateClaims({
-        page,
-        operations: [
-          {
-            op: "add",
-            statement: "First fact.",
-            evidence: [{ resource: firstResource }],
-          },
-        ],
-      }),
-      session.updateClaims({
-        page,
-        operations: [
-          {
-            op: "add",
-            statement: "Second fact.",
-            evidence: [{ resource: secondResource }],
-          },
-        ],
-      }),
-    ]);
-
-    expect(results.map((result) => result.revision)).toEqual([1, 2]);
-    expect(session.fetchClaims(page).claims.map((claim) => claim.id)).toEqual([
-      "claim_first",
-      "claim_second",
-    ]);
-  });
-
-  test("requires an empty fetched claim set before deletion", async () => {
-    const page = "/openwiki/page.md";
-    const session = new ClaimSession({
-      resolver: createResolver(new Map()),
-      persisted: new Map([[page, persistedClaims([EXISTING_CLAIM])]]),
-      issues: [],
-      orphanPages: [],
-    });
-
-    session.fetchClaims(page);
-    expect(() => session.assertReadyForDeletion(page)).toThrow(
-      "Delete all claims",
-    );
-    await session.updateClaims({
-      page,
-      operations: [{ op: "delete", id: "claim_existing" }],
-    });
-    expect(() => session.recordDeletion(page)).toThrow("Call fetch_claims");
-    session.fetchClaims(page);
-    expect(() => session.recordDeletion(page)).not.toThrow();
-  });
-
-  test("failed mutations preserve fetch and write eligibility", async () => {
-    const page = "/openwiki/page.md";
-    const session = new ClaimSession({
-      resolver: createResolver(new Map()),
-      persisted: new Map([[page, persistedClaims([EXISTING_CLAIM])]]),
-      issues: [],
-      orphanPages: [],
-    });
-    session.fetchClaims(page);
 
     await expect(
-      session.updateClaims({
-        page,
-        operations: [
-          {
-            op: "add",
-            statement: "Missing fact.",
-            evidence: [{ resource: "memory://missing" }],
-          },
-        ],
-      }),
-    ).rejects.toThrow(ClaimSessionError);
-
-    expect(() => session.assertReadyForWrite(page)).not.toThrow();
-  });
-
-  test("finalizes only synchronized pages and removes orphans", async () => {
-    const reconciledPage = "/openwiki/reconciled.md";
-    const untouchedPage = "/openwiki/untouched.md";
-    const orphanPage = "/openwiki/orphan.md";
-    await writePage(reconciledPage, "# Reconciled\n");
-    await writePage(untouchedPage, "# Untouched\n");
-    const store = new ClaimsStore(rootDir);
-    const reconciledPersisted = persistedClaims(
-      [EXISTING_CLAIM],
-      await store.hashPage(reconciledPage),
-    );
-    const untouchedPersisted = persistedClaims(
-      [EXISTING_CLAIM],
-      await store.hashPage(untouchedPage),
-    );
-    await store.writePage(reconciledPage, reconciledPersisted);
-    await store.writePage(untouchedPage, untouchedPersisted);
-    await store.writePage(orphanPage, persistedClaims([]));
-    const untouchedSidecar = path.join(
-      rootDir,
-      "openwiki/.claims/untouched.json",
-    );
-    const untouchedBefore = await readFile(untouchedSidecar, "utf8");
-    const resource = "memory://feature";
-    const session = new ClaimSession({
-      resolver: createResolver(
-        new Map([[resource, resolved(resource, "revision:2")]]),
-      ),
-      persisted: new Map([
-        [reconciledPage, reconciledPersisted],
-        [untouchedPage, untouchedPersisted],
+      claims.write(backend, "/openwiki/missing.md", "# Missing\n", [
+        { text: PRIORITY, evidence: [RESOURCE] },
       ]),
-      issues: [
-        {
-          page: reconciledPage,
-          kind: "stale",
-          claimId: "claim_existing",
-          resources: [resource],
-        },
-      ],
-      orphanPages: [orphanPage],
-    });
-    await session.updateClaims({
-      page: reconciledPage,
-      operations: [
-        {
-          op: "update",
-          id: "claim_existing",
-          statement: "The feature is reconciled.",
-          evidence: [{ resource }],
-        },
-      ],
-    });
-    session.fetchClaims(reconciledPage);
-    session.recordWrite(reconciledPage);
-
-    await session.finalize(store);
-
-    expect((await store.loadPage(reconciledPage))?.claims[0]?.statement).toBe(
-      "The feature is reconciled.",
-    );
-    await expect(readFile(untouchedSidecar, "utf8")).resolves.toBe(
-      untouchedBefore,
-    );
-    await expect(store.loadPage(orphanPage)).resolves.toBeNull();
-  });
-
-  test("does not mutate persisted sidecars before finalization", async () => {
-    const page = "/openwiki/page.md";
-    await writePage(page, "# Page\n");
-    const store = new ClaimsStore(rootDir);
-    const persisted = persistedClaims(
-      [EXISTING_CLAIM],
-      await store.hashPage(page),
-    );
-    await store.writePage(page, persisted);
-    const resource = "memory://feature";
-    const session = new ClaimSession({
-      resolver: createResolver(
-        new Map([[resource, resolved(resource, "revision:2")]]),
+    ).rejects.toThrow("does not occur");
+    await expect(
+      claims.write(
+        backend,
+        "/openwiki/ambiguous.md",
+        `${PRIORITY}\n${PRIORITY}\n`,
+        [{ text: PRIORITY, evidence: [RESOURCE] }],
       ),
-      persisted: new Map([[page, persisted]]),
-      issues: [],
-      orphanPages: [],
-    });
-
-    await session.updateClaims({
-      page,
-      operations: [
-        {
-          op: "update",
-          id: "claim_existing",
-          statement: "Working state only.",
-          evidence: [{ resource }],
-        },
-      ],
-    });
-
-    await expect(store.loadPage(page)).resolves.toEqual(persisted);
+    ).rejects.toThrow("larger exact quote");
   });
 
-  test("keeps an unfinished page stale for the next preflight", async () => {
-    const page = "/openwiki/page.md";
-    await writePage(page, "# Page\n");
-    const store = new ClaimsStore(rootDir);
-    const persisted = persistedClaims(
-      [EXISTING_CLAIM],
-      await store.hashPage(page),
-    );
-    await store.writePage(page, persisted);
-    const resource = "memory://feature";
-    const resolver = createResolver(
-      new Map([[resource, resolved(resource, "revision:2")]]),
-    );
-    const session = new ClaimSession({
-      resolver,
-      persisted: new Map([[page, persisted]]),
-      issues: [
-        {
-          page,
-          kind: "stale",
-          claimId: EXISTING_CLAIM.id,
-          resources: [resource],
-        },
-      ],
-      orphanPages: [],
-    });
+  test("rejects serialized grounding metadata before writing Markdown", async () => {
+    const claims = session();
+    const malformed = `${FIFO}\n</content><parameter name="grounding">[]`;
 
-    await session.updateClaims({
-      page,
-      operations: [
-        {
-          op: "update",
-          id: EXISTING_CLAIM.id,
-          statement: "The feature changed.",
-          evidence: [{ resource }],
-        },
-      ],
-    });
+    await expect(claims.write(backend, PAGE, malformed, [])).rejects.toThrow(
+      "contains serialized grounding tool metadata",
+    );
 
-    await expect(session.finalize(store)).resolves.toEqual([
-      { page, issues: [], requiresPageWrite: true },
-    ]);
-    await expect(store.loadPage(page)).resolves.toEqual(persisted);
-    await expect(runClaimsPreflight(store, resolver)).resolves.toMatchObject({
-      context: {
-        issues: [
-          {
-            page,
-            kind: "stale",
-            claimId: EXISTING_CLAIM.id,
-            resources: [resource],
-          },
-        ],
-      },
-    });
+    await expect(store.loadPage(PAGE)).resolves.toBeNull();
+    await expect(
+      readFile(path.join(rootDir, "openwiki/page.md"), "utf8"),
+    ).rejects.toThrow();
   });
 
-  test("persists completed pages and reports unfinished reconciliation", async () => {
-    const reconciledPage = "/openwiki/reconciled.md";
-    const remainingPage = "/openwiki/remaining.md";
-    await writePage(reconciledPage, "# Reconciled\n");
-    await writePage(remainingPage, "# Remaining\n");
-    const store = new ClaimsStore(rootDir);
-    const session = new ClaimSession({
-      resolver: createResolver(new Map()),
-      persisted: new Map(),
-      issues: [
-        { page: reconciledPage, kind: "ungrounded-page" },
-        { page: remainingPage, kind: "ungrounded-page" },
-      ],
-      orphanPages: [],
-    });
-    session.fetchClaims(reconciledPage);
-    session.recordWrite(reconciledPage);
-
-    await expect(session.finalize(store)).resolves.toEqual([
+  test("edit removes replaced grounding, creates replacement grounding, and preserves outside Claims", async () => {
+    const content = `# Queue\n\n${OUTSIDE}\n\n${FIFO}\n`;
+    const persisted = await seed(content, [
       {
-        page: remainingPage,
-        issues: [{ page: remainingPage, kind: "ungrounded-page" }],
-        requiresPageWrite: true,
+        id: "claim_outside",
+        statement: OUTSIDE,
+        evidence: [{ resource: OTHER_RESOURCE, version: "version:1" }],
+      },
+      {
+        id: "claim_old",
+        statement: FIFO,
+        evidence: [{ resource: RESOURCE, version: "version:1" }],
       },
     ]);
-    await expect(store.loadPage(reconciledPage)).resolves.toEqual(
-      expect.objectContaining({ claims: [] }),
-    );
-    await expect(store.loadPage(remainingPage)).resolves.toBeNull();
+
+    await session(persisted).edit(backend, PAGE, FIFO, PRIORITY, false, [
+      { text: PRIORITY, evidence: [RESOURCE] },
+    ]);
+
+    const result = await store.loadPage(PAGE);
+    expect(result?.claims).toEqual([
+      expect.objectContaining({ id: "claim_outside", statement: OUTSIDE }),
+      expect.objectContaining({ id: "claim_1", statement: PRIORITY }),
+    ]);
+    expect(result?.claims.map((claim) => claim.id)).not.toContain("claim_old");
   });
 
-  test("discharges claim obligations only through mutation and a final write", async () => {
-    const page = "/openwiki/page.md";
-    const secondClaim: Claim = {
-      id: "claim_second",
-      statement: "The second feature exists.",
-      evidence: [{ resource: "memory://second", version: "revision:1" }],
+  test("style-only edits preserve existing Claims", async () => {
+    const persisted = await seed(`# Queue\n\n${FIFO}\n`, [
+      {
+        id: "claim_fifo",
+        statement: FIFO,
+        evidence: [{ resource: RESOURCE, version: "version:1" }],
+      },
+    ]);
+
+    await session(persisted).edit(
+      backend,
+      PAGE,
+      "# Queue",
+      "# Task queue",
+      false,
+      [],
+    );
+
+    expect((await store.loadPage(PAGE))?.claims).toEqual(
+      persisted.get(PAGE)?.claims,
+    );
+  });
+
+  test("full writes preserve unchanged grounded prose", async () => {
+    const persisted = await seed(`# Queue\n\n${FIFO}\n`, [
+      {
+        id: "claim_fifo",
+        statement: FIFO,
+        evidence: [{ resource: RESOURCE, version: "version:1" }],
+      },
+    ]);
+
+    await session(persisted).write(
+      backend,
+      PAGE,
+      `# Task queue\n\nIntro.\n\n${FIFO}\n`,
+      [],
+    );
+
+    expect((await store.loadPage(PAGE))?.claims).toEqual(
+      persisted.get(PAGE)?.claims,
+    );
+  });
+
+  test("stale prose that survives a write remains stale until explicitly regrounded", async () => {
+    const persisted = await seed(`# Queue\n\n${FIFO}\n`, [
+      {
+        id: "claim_fifo",
+        statement: FIFO,
+        evidence: [{ resource: RESOURCE, version: "version:1" }],
+      },
+    ]);
+    versions.set(RESOURCE, "version:2");
+    const claims = session(persisted);
+
+    await claims.write(
+      backend,
+      PAGE,
+      `# Queue\n\n${FIFO}\n\nMore detail.\n`,
+      [],
+    );
+
+    expect((await store.loadPage(PAGE))?.claims[0]?.evidence[0]?.version).toBe(
+      "version:1",
+    );
+    expect(
+      await claims.augmentRead(PAGE, await store.readPage(PAGE)),
+    ).toContain("may be stale");
+  });
+
+  test("regrounding unchanged prose preserves its internal ID and refreshes evidence", async () => {
+    const content = `# Queue\n\n${FIFO}\n`;
+    const persisted = await seed(content, [
+      {
+        id: "claim_fifo",
+        statement: FIFO,
+        evidence: [{ resource: RESOURCE, version: "version:1" }],
+      },
+    ]);
+    versions.set(RESOURCE, "version:2");
+
+    await session(persisted).write(backend, PAGE, content, [
+      { text: FIFO, evidence: [RESOURCE] },
+    ]);
+
+    expect((await store.loadPage(PAGE))?.claims).toEqual([
+      {
+        id: "claim_fifo",
+        statement: FIFO,
+        evidence: [{ resource: RESOURCE, version: "version:2" }],
+      },
+    ]);
+  });
+
+  test("reads surface stale prose and evidence but omit metadata for current Claims", async () => {
+    const persisted = await seed(`# Queue\n\n${FIFO}\n`, [
+      {
+        id: "claim_fifo",
+        statement: FIFO,
+        evidence: [{ resource: RESOURCE, version: "version:1" }],
+      },
+    ]);
+    const claims = session(persisted);
+    const current = await claims.augmentRead(PAGE, await store.readPage(PAGE));
+    expect(current).toBe(`# Queue\n\n${FIFO}\n`);
+    expect(current).not.toContain("claim_fifo");
+
+    versions.set(RESOURCE, "version:2");
+    const stale = await claims.augmentRead(PAGE, await store.readPage(PAGE));
+    expect(stale).toContain("<grounding-warning>");
+    expect(stale).toContain(FIFO);
+    expect(stale).toContain(RESOURCE);
+    expect(stale).not.toContain("claim_fifo");
+  });
+
+  test("deleting a page automatically deletes its Claims state", async () => {
+    const persisted = await seed(`# Queue\n\n${FIFO}\n`, [
+      {
+        id: "claim_fifo",
+        statement: FIFO,
+        evidence: [{ resource: RESOURCE, version: "version:1" }],
+      },
+    ]);
+
+    await session(persisted).delete(backend, PAGE);
+
+    await expect(store.loadPage(PAGE)).resolves.toBeNull();
+    await expect(
+      readFile(path.join(rootDir, "openwiki/page.md"), "utf8"),
+    ).rejects.toThrow();
+  });
+
+  test("evidence changing between grounding and persistence rolls back Markdown and sidecar", async () => {
+    let calls = 0;
+    const racingResolver: EvidenceResolver = {
+      resolve(resource) {
+        calls += 1;
+        const version = calls === 1 ? "version:1" : "version:2";
+        return Promise.resolve({
+          evidence: { resource, version },
+          content: version,
+        });
+      },
     };
-    const session = new ClaimSession({
-      resolver: createResolver(
-        new Map([
-          ["memory://feature", resolved("memory://feature", "revision:2")],
-          ["memory://second", resolved("memory://second", "revision:2")],
-        ]),
-      ),
-      persisted: new Map([
-        [page, persistedClaims([EXISTING_CLAIM, secondClaim])],
+    const claims = session(new Map(), racingResolver);
+
+    await expect(
+      claims.write(backend, PAGE, `# Queue\n\n${FIFO}\n`, [
+        { text: FIFO, evidence: [RESOURCE] },
       ]),
-      issues: [
-        {
-          page,
-          kind: "stale",
-          claimId: EXISTING_CLAIM.id,
-          resources: ["memory://feature"],
-        },
-        {
-          page,
-          kind: "stale",
-          claimId: secondClaim.id,
-          resources: ["memory://second"],
-        },
-      ],
-      orphanPages: [],
-    });
+    ).rejects.toThrow("Evidence changed while grounding");
 
-    session.fetchClaims(page);
-    const initialOutstanding = await session.getOutstandingReconciliation();
-    expect(initialOutstanding).toHaveLength(1);
-    expect(initialOutstanding[0]?.page).toBe(page);
-    expect(initialOutstanding[0]?.issues.map((issue) => issue.claimId)).toEqual(
-      [EXISTING_CLAIM.id, secondClaim.id],
-    );
-
-    await session.updateClaims({
-      page,
-      operations: [
-        {
-          op: "update",
-          id: EXISTING_CLAIM.id,
-          statement: EXISTING_CLAIM.statement,
-          evidence: [{ resource: "memory://feature" }],
-        },
-      ],
-    });
-    expect(
-      (await session.getOutstandingReconciliation())[0]?.issues.map(
-        (issue) => issue.claimId,
-      ),
-    ).toEqual([secondClaim.id]);
-
-    await session.updateClaims({
-      page,
-      operations: [{ op: "delete", id: secondClaim.id }],
-    });
-    expect(await session.getOutstandingReconciliation()).toEqual([
-      { page, issues: [], requiresPageWrite: true },
-    ]);
-
-    session.fetchClaims(page);
-    session.recordWrite(page);
-    await expect(session.getOutstandingReconciliation()).resolves.toEqual([]);
+    await expect(store.loadPage(PAGE)).resolves.toBeNull();
+    await expect(
+      readFile(path.join(rootDir, "openwiki/page.md"), "utf8"),
+    ).rejects.toThrow();
   });
 
-  test("records owned translations at the unchanged revision", async () => {
-    const page = "/openwiki/page.md";
-    await writePage(page, "# Translated\n");
-    const store = new ClaimsStore(rootDir);
-    const session = new ClaimSession({
-      resolver: createResolver(
-        new Map([
-          [
-            EXISTING_CLAIM.evidence[0].resource,
-            resolved(
-              EXISTING_CLAIM.evidence[0].resource,
-              EXISTING_CLAIM.evidence[0].version,
-            ),
-          ],
-        ]),
-      ),
-      persisted: new Map([[page, persistedClaims([EXISTING_CLAIM])]]),
-      issues: [],
-      orphanPages: [],
-    });
-
-    session.recordOwnedTranslation(page);
-    expect(() => session.assertReadyForWrite(page)).toThrow(
-      "Call fetch_claims",
-    );
-    await session.finalize(store);
-
-    await expect(store.loadPage(page)).resolves.toEqual(
-      expect.objectContaining({ claims: [EXISTING_CLAIM] }),
-    );
-  });
-
-  test("exposes translation claims only for fresh persisted pages", () => {
-    const freshPage = "/openwiki/fresh.md";
-    const issueKinds = [
-      "stale",
-      "unresolved",
-      "ungrounded-page",
-      "out-of-sync-page",
-    ] as const;
-    const issuePages = issueKinds.map(
-      (kind) => `/openwiki/${kind.replaceAll("-", "_")}.md`,
-    );
-    const persisted = new Map<string, PageClaims>([
-      [freshPage, persistedClaims([EXISTING_CLAIM])],
-      ...issuePages
-        .slice(0, 2)
-        .map((page) => [page, persistedClaims([EXISTING_CLAIM])] as const),
-      [issuePages[3], persistedClaims([EXISTING_CLAIM])],
+  test("finalization permits and preserves stale knowledge debt", async () => {
+    const persisted = await seed(`# Queue\n\n${FIFO}\n`, [
+      {
+        id: "claim_fifo",
+        statement: FIFO,
+        evidence: [{ resource: RESOURCE, version: "version:1" }],
+      },
     ]);
-    const session = new ClaimSession({
-      resolver: createResolver(new Map()),
-      persisted,
-      issues: issueKinds.map((kind, index) => ({
-        page: issuePages[index],
-        kind,
-        ...(kind === "stale" || kind === "unresolved"
-          ? {
-              claimId: "claim_existing",
-              resources: ["memory://feature"],
-            }
-          : {}),
-      })),
-      orphanPages: [],
-    });
+    versions.set(RESOURCE, "version:2");
+    const claims = session(persisted);
 
-    const claims = session.getOwnedTranslationClaims(freshPage);
-    expect(claims).toEqual([EXISTING_CLAIM]);
-    if (claims) {
-      claims[0].statement = "Mutated clone.";
-    }
-    expect(session.getOwnedTranslationClaims(freshPage)).toEqual([
-      EXISTING_CLAIM,
-    ]);
-    for (const page of issuePages) {
-      expect(session.getOwnedTranslationClaims(page)).toBeNull();
-      expect(() => session.recordOwnedTranslation(page)).toThrow(
-        "outside agent reconciliation",
-      );
-    }
-    expect(
-      session.getOwnedTranslationClaims("/openwiki/new-page.md"),
-    ).toBeNull();
-  });
-
-  test.each([
-    ["disappears", null, "Evidence disappeared"],
-    ["changes", resolved("memory://feature", "revision:2"), "Evidence changed"],
-  ])(
-    "aborts all sidecar mutation when evidence %s before finalization",
-    async (_condition, finalOutcome, expectedMessage) => {
-      const page = "/openwiki/page.md";
-      const orphan = "/openwiki/orphan.md";
-      await writePage(page, "# Page\n");
-      const store = new ClaimsStore(rootDir);
-      await store.writePage(orphan, persistedClaims([]));
-      const outcomes = new Map<string, ResolvedEvidence | null | Error>([
-        ["memory://feature", resolved("memory://feature", "revision:1")],
-      ]);
-      const session = new ClaimSession({
-        resolver: createResolver(outcomes),
-        persisted: new Map(),
-        issues: [{ page, kind: "ungrounded-page" }],
-        orphanPages: [orphan],
-        createClaimId: () => "claim_new",
-      });
-      await session.updateClaims({
-        page,
-        operations: [
-          {
-            op: "add",
-            statement: "The feature exists.",
-            evidence: [{ resource: "memory://feature" }],
-          },
-        ],
-      });
-      session.fetchClaims(page);
-      session.recordWrite(page);
-      outcomes.set("memory://feature", finalOutcome);
-      const writeSidecar = vi.spyOn(store, "writePage");
-      const deleteSidecar = vi.spyOn(store, "deletePage");
-
-      await expect(session.finalize(store)).rejects.toThrow(expectedMessage);
-      expect(writeSidecar).not.toHaveBeenCalled();
-      expect(deleteSidecar).not.toHaveBeenCalled();
-      await expect(store.loadPage(orphan)).resolves.not.toBeNull();
-    },
-  );
-
-  test("validates every page hash before deleting or writing sidecars", async () => {
-    const readyPage = "/openwiki/ready.md";
-    const missingPage = "/openwiki/missing.md";
-    const orphan = "/openwiki/orphan.md";
-    await writePage(readyPage, "# Ready\n");
-    await writePage(missingPage, "# Missing\n");
-    const store = new ClaimsStore(rootDir);
-    await store.writePage(orphan, persistedClaims([]));
-    const session = new ClaimSession({
-      resolver: createResolver(new Map()),
-      persisted: new Map(),
-      issues: [
-        { page: readyPage, kind: "ungrounded-page" },
-        { page: missingPage, kind: "ungrounded-page" },
-      ],
-      orphanPages: [orphan],
-    });
-    for (const page of [readyPage, missingPage]) {
-      session.fetchClaims(page);
-      session.recordWrite(page);
-    }
-    await unlink(path.join(rootDir, "openwiki/missing.md"));
-    const writeSidecar = vi.spyOn(store, "writePage");
-    const deleteSidecar = vi.spyOn(store, "deletePage");
-
-    await expect(session.finalize(store)).rejects.toThrow("Unable to hash");
-    expect(writeSidecar).not.toHaveBeenCalled();
-    expect(deleteSidecar).not.toHaveBeenCalled();
-    await expect(store.loadPage(orphan)).resolves.not.toBeNull();
+    await expect(claims.finalize()).resolves.toBeUndefined();
+    expect((await store.loadPage(PAGE))?.claims[0]?.evidence[0]?.version).toBe(
+      "version:1",
+    );
   });
 });

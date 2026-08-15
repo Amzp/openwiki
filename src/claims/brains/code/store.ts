@@ -89,6 +89,11 @@ export class ClaimsStore {
    */
   private readonly claimsDir: string;
 
+  /**
+   * Creates a repository-scoped Claims store.
+   *
+   * @param rootDir - Absolute repository root containing `openwiki/`.
+   */
   constructor(rootDir: string) {
     if (!path.isAbsolute(rootDir)) {
       throw new ClaimsPersistenceError(
@@ -215,6 +220,30 @@ export class ClaimsStore {
     } catch (error) {
       throw new ClaimsPersistenceError(
         `Unable to hash ${normalizeWikiPagePath(page)}: ${toErrorMessage(error)}`,
+      );
+    }
+  }
+
+  /**
+   * Reads the complete current Markdown for one grounded page.
+   *
+   * @param page - Virtual generated-page path.
+   * @returns Complete Markdown content.
+   */
+  async readPage(page: string): Promise<string> {
+    const normalizedPage = normalizeWikiPagePath(page);
+    const pagePath = path.join(this.rootDir, toRepositoryPagePath(page));
+    const physicalPage = await this.resolveExistingRegularFile(pagePath);
+    if (!physicalPage) {
+      throw new ClaimsPersistenceError(
+        `Unable to read ${normalizedPage}: file does not exist`,
+      );
+    }
+    try {
+      return await readFile(physicalPage, "utf8");
+    } catch (error) {
+      throw new ClaimsPersistenceError(
+        `Unable to read ${normalizedPage}: ${toErrorMessage(error)}`,
       );
     }
   }

@@ -201,7 +201,7 @@ describe("resolveStartupCommand", () => {
     }
   });
 
-  test("still requires credentials when clean Git state has grounding issues", async () => {
+  test("allows a clean update to skip despite durable grounding debt", async () => {
     const repo = await createRepoWithOpenWiki();
     await writeFile(
       path.join(repo, "openwiki", "quickstart.md"),
@@ -218,10 +218,7 @@ describe("resolveStartupCommand", () => {
       isStdinTTY: false,
     });
 
-    expect(result.kind).toBe("error");
-    if (result.kind === "error") {
-      expect(result.message).toContain("OPENROUTER_API_KEY is required");
-    }
+    expect(result).toEqual(updatePrintCommand());
   });
 
   test("still requires credentials when an update message is supplied", async () => {
